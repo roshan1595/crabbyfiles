@@ -78,27 +78,61 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     }
 }
 
+fn png_crc32(kind: &[u8], body: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in kind.iter().chain(body.iter()) {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
 fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 8usize;
+    let mut found: Option<Vec<u8>> = None;
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &data[pos + 4..pos + 8];
-        let body = data.get(pos + 8..pos + 8 + len)?;
+        let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        let crc_at = pos + 8 + len;
+        let stored_crc = u32::from_be_bytes(data.get(crc_at..crc_at + 4)?.try_into().ok()?);
         if kind == b"iCCP" {
+            // Exactly one iCCP, before PLTE/IDAT, with a
+            // nonempty profile name and a valid CRC: a
+            // second or late or corrupt iCCP makes which
+            // profile describes the pixels ambiguous.
+            if found.is_some() || png_crc32(kind, body) != stored_crc {
+                return None;
+            }
             let nul = body.iter().position(|&b| b == 0)?;
+            if nul == 0 {
+                return None;
+            }
             // name, compression byte (0 = zlib), compressed profile
             if body.get(nul + 1) != Some(&0) {
                 return None;
             }
             let raw = render::image::inflate_zlib_limited(&body[nul + 2..], MAX_PROFILE).ok()?;
-            return (raw.len() <= MAX_PROFILE).then_some(raw);
+            if raw.len() > MAX_PROFILE {
+                return None;
+            }
+            found = Some(raw);
         }
-        if kind == b"IDAT" || kind == b"IEND" {
-            return None;
+        if kind == b"PLTE" || kind == b"IDAT" || kind == b"IEND" {
+            // iCCP after PLTE is out of order; either way
+            // the search ends here so a late duplicate
+            // cannot replace the profile already found.
+            return found;
         }
-        pos += 12 + len;
+        pos = crc_at.checked_add(4)?;
     }
-    None
+    found
 }
 
 fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
@@ -162,15 +196,33 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
+    // The RIFF size field bounds the container: an ICCP chunk
+    // appended past it is not part of this image, however
+    // well-formed it looks.
+    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    // A zero RIFF size is the streaming-writer placeholder;
+    // treat it as unbounded rather than empty. A nonzero
+    // size is a hard bound.
+    let end = if riff_len == 0 {
+        data.len()
+    } else {
+        8usize.checked_add(riff_len)?.min(data.len())
+    };
+    if (riff_len != 0 && riff_len < 4) || end < 12 {
+        return None;
+    }
     let mut pos = 12usize;
-    while pos + 8 <= data.len() {
+    while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = data.get(pos + 8..pos + 8 + len)?;
+        let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        if pos + 8 + len > end {
+            return None;
+        }
         if kind == b"ICCP" {
             return (len <= MAX_PROFILE).then(|| body.to_vec());
         }
-        pos += 8 + len + (len & 1);
+        pos = pos.checked_add(8 + len + (len & 1))?;
     }
     None
 }
@@ -185,7 +237,12 @@ fn tiff_icc(data: &[u8]) -> Option<Vec<u8>> {
 
 struct Profile {
     name: String,
+    class: [u8; 4],
     space: [u8; 4],
+    pcs: [u8; 4],
+    /// A tag signature appeared twice: geometry is
+    /// ambiguous and must not be resolved first-wins.
+    duplicate_tags: bool,
     primaries: Option<[[f64; 3]; 3]>, // rXYZ, gXYZ, bXYZ columns
     trc: Option<[Trc; 3]>,
     lut: Option<LutKind>,
@@ -308,6 +365,18 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
     for r in 0..3 {
         for c in 0..3 {
             matrix[r][c] = s15(t.get(12 + (r * 3 + c) * 4..)?)?;
+        }
+    }
+    // For device-RGB input the lut8/lut16 matrix shall be
+    // the identity (it only transforms PCSXYZ input, which
+    // A2B0 never has). A non-identity matrix is malformed;
+    // applying it would permute hues before the CLUT.
+    for r in 0..3 {
+        for c in 0..3 {
+            let want = if r == c { 1.0 } else { 0.0 };
+            if (matrix[r][c] - want).abs() > 0.001 {
+                return None;
+            }
         }
     }
     let (in_entries, out_entries, mut pos) = if sixteen {
@@ -516,6 +585,14 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
     let offset = |i: usize| -> Option<usize> {
         Some(u32::from_be_bytes(t.get(12 + i * 4..16 + i * 4)?.try_into().ok()?) as usize)
     };
+    // A stage offset into the 32-byte header (or past the
+    // tag) is forged geometry, not a stage.
+    for i in 0..5 {
+        let at = offset(i)?;
+        if at != 0 && !(32..t.len()).contains(&at) {
+            return None;
+        }
+    }
     // Offsets: B curves, matrix, M curves, CLUT, A curves.
     let b_curves = parse_curves(t, offset(0)?)?;
     let matrix = match offset(1)? {
@@ -543,6 +620,12 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
             if !(2..=64).contains(&grid) || head[1] != grid as u8 || head[2] != grid as u8 {
                 return None;
             }
+            // Grid bytes for input channels 4..16 must be
+            // zero; a nonzero byte declares extra CLUT
+            // dimensions we would silently read as 3-D.
+            if head[3..16].iter().any(|&b| b != 0) {
+                return None;
+            }
             let precision = head[16];
             if precision != 1 && precision != 2 {
                 return None;
@@ -566,14 +649,26 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
         }
     };
     let a_curves = parse_curves(t, offset(4)?)?;
-    // An mAB with no stage at all would silently claim a
-    // conversion it did not perform.
-    if a_curves.is_none()
-        && clut.is_none()
-        && m_curves.is_none()
-        && matrix.is_none()
-        && b_curves.is_none()
-    {
+    // Only four stage combinations are legal mAB (ICC.1
+    // lutAtoBType): B; M+matrix+B; A+CLUT+B;
+    // A+CLUT+M+matrix+B. Anything else (A-only, CLUT-only,
+    // matrix without M, no B curves, ...) is malformed and
+    // must be named not-converted, not evaluated as if the
+    // stages present were a complete device->PCS transform.
+    let legal = b_curves.is_some()
+        && match (
+            a_curves.is_some(),
+            clut.is_some(),
+            m_curves.is_some(),
+            matrix.is_some(),
+        ) {
+            (false, false, false, false) => true,
+            (false, false, true, true) => true,
+            (true, true, false, false) => true,
+            (true, true, true, true) => true,
+            _ => false,
+        };
+    if !legal {
         return None;
     }
     Some(Mab {
@@ -638,10 +733,12 @@ impl Trc {
                         }
                     }
                     _ => {
-                        if v >= get(6, 0.0) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(4, 0.0)
+                        // Params [g,a,b,c,d,e,f]:
+                        // Y=(aX+b)^g+e for X>=d, else Y=cX+f.
+                        if v >= get(4, 0.0) {
+                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(5, 0.0)
                         } else {
-                            get(3, 0.0) * v + get(5, 0.0)
+                            get(3, 0.0) * v + get(6, 0.0)
                         }
                     }
                 }
@@ -667,10 +764,20 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         return None;
     }
     let p = &p[..declared];
+    let class: [u8; 4] = p[12..16].try_into().ok()?;
     let space: [u8; 4] = p[16..20].try_into().ok()?;
+    let pcs: [u8; 4] = p[20..24].try_into().ok()?;
     let count = u32::from_be_bytes(p[128..132].try_into().ok()?) as usize;
     if count > 256 || 132 + count * 12 > p.len() {
         return None;
+    }
+    let mut duplicate_tags = false;
+    for i in 0..count {
+        for j in i + 1..count {
+            if p[132 + i * 12..136 + i * 12] == p[132 + j * 12..136 + j * 12] {
+                duplicate_tags = true;
+            }
+        }
     }
     let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
         for i in 0..count {
@@ -704,7 +811,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         },
         _ => None,
     };
-    let pcs_lab = &p[20..24] == b"Lab ";
+    let pcs_lab = &pcs == b"Lab ";
     let lut = tag(b"A2B0").and_then(|t| {
         parse_lut(t, pcs_lab)
             .map(LutKind::Mft)
@@ -712,11 +819,31 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
     });
     Some(Profile {
         name,
+        class,
         space,
+        pcs,
+        duplicate_tags,
         primaries,
         trc,
         lut,
     })
+}
+
+/// Profile names are attacker-controlled text shown in the
+/// UI and agent reports: strip control characters and
+/// bidi overrides so a name cannot forge log lines or
+/// visually reorder the text around it.
+fn sanitize_profile_name(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('\0')
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .take(512)
+        .collect()
 }
 
 fn parse_desc(t: &[u8]) -> Option<String> {
@@ -727,13 +854,7 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             // Cap before allocating: a desc tag can declare
             // megabytes of "name" the UI would carry whole.
             let s = t.get(12..12 + n.saturating_sub(1).min(2048))?;
-            let s: String = String::from_utf8_lossy(s)
-                .trim()
-                .trim_matches('\0')
-                .trim()
-                .chars()
-                .take(512)
-                .collect();
+            let s: String = sanitize_profile_name(&String::from_utf8_lossy(s));
             (!s.is_empty()).then_some(s)
         }
         b"mluc" => {
@@ -745,13 +866,7 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
-            let s: String = String::from_utf16_lossy(&units)
-                .trim()
-                .trim_matches('\0')
-                .trim()
-                .chars()
-                .take(512)
-                .collect();
+            let s: String = sanitize_profile_name(&String::from_utf16_lossy(&units));
             (!s.is_empty()).then_some(s)
         }
         _ => None,
@@ -765,11 +880,23 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
             if n == 0 {
                 Some(Trc::Gamma(1.0))
             } else if n == 1 {
-                // u8Fixed8 gamma.
+                // u8Fixed8 gamma. Zero maps every value
+                // (black included) to 1; absurd gammas are
+                // forged, not tone curves.
                 let v = u16::from_be_bytes(t.get(12..14)?.try_into().ok()?);
-                Some(Trc::Gamma(v as f64 / 256.0))
+                let gamma = v as f64 / 256.0;
+                if !(0.05..=10.0).contains(&gamma) {
+                    return None;
+                }
+                Some(Trc::Gamma(gamma))
             } else {
                 if n > 65536 {
+                    return None;
+                }
+                // Preflight the byte range before allocating:
+                // a 12-byte tag declaring 65536 entries must
+                // not force a 512 KiB table allocation.
+                if 12usize.checked_add(n.checked_mul(2)?)? > t.len() {
                     return None;
                 }
                 let mut table = Vec::with_capacity(n);
@@ -787,6 +914,15 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
             for i in 0..nparams {
                 params.push(s15(t.get(12 + i * 4..)?)?);
             }
+            // Gamma and slope must be positive and sane:
+            // powf of a negative base is NaN, and a NaN
+            // "conversion" silently renders black.
+            if !(0.05..=10.0).contains(&params[0])
+                || (kind >= 1 && !(0.0 < params[1] && params[1] <= 10.0))
+                || params.iter().any(|v| !v.is_finite() || v.abs() > 100.0)
+            {
+                return None;
+            }
             Some(Trc::Parametric(kind, params))
         }
         _ => None,
@@ -801,19 +937,52 @@ const SRGB_PRIMARIES: [[f64; 3]; 3] = [
     [0.1430664, 0.0606079, 0.7140961],
 ];
 
+fn trc_is_srgb_like(trc: &Trc) -> bool {
+    // Compare against the sRGB EOTF at probe points: gamma
+    // 2.2, the piecewise parametric form and sampled tables
+    // all pass; linear (gamma 1) and print gammas do not.
+    let srgb = |x: f64| {
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [0.1f64, 0.25, 0.5, 0.75, 1.0]
+        .iter()
+        .all(|&x| (trc.linearize(x) - srgb(x)).abs() < 0.03)
+}
+
 fn is_srgb(profile: &Profile) -> bool {
     // Primaries are authoritative when present: a wide-gamut
     // profile merely *named* "...sRGB..." (or "Not sRGB")
     // must still convert, not pass through as if it were
-    // sRGB. The name is only a fallback for profiles with no
-    // matrix tags at all.
-    match &profile.primaries {
-        Some(p) => p
-            .iter()
-            .zip(SRGB_PRIMARIES.iter())
-            .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01)),
-        None => profile.name.to_ascii_lowercase().contains("srgb"),
+    // sRGB. The name is only a fallback for profiles with
+    // no transform data at all. sRGB primaries with a
+    // linear TRC are linear-light, not sRGB, and an A2B0
+    // LUT is authoritative over both name and primaries.
+    if profile.lut.is_some() {
+        return false;
     }
+    match (&profile.primaries, &profile.trc) {
+        (Some(p), Some(trc)) => {
+            p.iter()
+                .zip(SRGB_PRIMARIES.iter())
+                .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
+                && trc.iter().all(trc_is_srgb_like)
+        }
+        (None, None) => profile.name.to_ascii_lowercase().contains("srgb"),
+        _ => false,
+    }
+}
+
+/// Whether the profile header describes a transform this
+/// viewer may honestly apply: input/display/output class,
+/// PCS XYZ or Lab, unambiguous tags.
+fn profile_applicable(profile: &Profile) -> bool {
+    !profile.duplicate_tags
+        && matches!(&profile.class, b"mntr" | b"scnr" | b"prtr")
+        && matches!(&profile.pcs, b"XYZ " | b"Lab ")
 }
 
 /// Inspect the embedded profile (if any) without touching pixels.
@@ -832,10 +1001,13 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     }
     let (bytes, source) = extract_icc(data)?;
     let profile = parse_profile(&bytes)?;
-    let conversion = if is_srgb(&profile) {
+    let conversion = if !profile_applicable(&profile) {
+        Conversion::NotConverted
+    } else if is_srgb(&profile) {
         Conversion::SrgbPassthrough
     } else if profile.space == *b"RGB "
-        && ((profile.primaries.is_some() && profile.trc.is_some()) || profile.lut.is_some())
+        && ((profile.pcs == *b"XYZ " && profile.primaries.is_some() && profile.trc.is_some())
+            || profile.lut.is_some())
     {
         Conversion::ConvertedToSrgb
     } else {
@@ -1400,5 +1572,575 @@ mod chunk4_tests {
         let declared = u32::from_be_bytes(profile[0..4].try_into().unwrap()) + 4;
         profile[0..4].copy_from_slice(&declared.to_be_bytes());
         assert!(parse_profile(&profile).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    fn desc_tag(name: &str) -> Vec<u8> {
+        let mut t = b"desc".to_vec();
+        t.extend([0; 4]);
+        t.extend(((name.len() + 1) as u32).to_be_bytes());
+        t.extend(name.bytes());
+        t.push(0);
+        t
+    }
+
+    fn curv_gamma(gamma_x256: u16) -> Vec<u8> {
+        let mut t = b"curv".to_vec();
+        t.extend([0; 4]);
+        t.extend(1u32.to_be_bytes());
+        t.extend(gamma_x256.to_be_bytes());
+        t
+    }
+
+    fn xyz_tag(col: [f64; 3]) -> Vec<u8> {
+        let mut t = b"XYZ ".to_vec();
+        t.extend([0; 4]);
+        for v in col {
+            t.extend(((v * 65536.0) as i32).to_be_bytes());
+        }
+        t
+    }
+
+    /// Generic profile builder: class/space/PCS are parameters
+    /// so forged-header cases can be expressed directly.
+    fn profile(
+        class: &[u8; 4],
+        space: &[u8; 4],
+        pcs: &[u8; 4],
+        tags: Vec<(&[u8; 4], Vec<u8>)>,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; 128 + 4 + tags.len() * 12];
+        out[12..16].copy_from_slice(class);
+        out[16..20].copy_from_slice(space);
+        out[20..24].copy_from_slice(pcs);
+        out[36..40].copy_from_slice(b"acsp");
+        out[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        let mut off = out.len();
+        for (i, (sig, body)) in tags.iter().enumerate() {
+            let e = 132 + i * 12;
+            out[e..e + 4].copy_from_slice(*sig);
+            out[e + 4..e + 8].copy_from_slice(&(off as u32).to_be_bytes());
+            out[e + 8..e + 12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            off += body.len();
+            while out.len() % 4 != 0 {
+                out.push(0);
+                off += 1;
+            }
+        }
+        let size = out.len() as u32;
+        out[0..4].copy_from_slice(&size.to_be_bytes());
+        out
+    }
+
+    fn jpeg(profile: &[u8]) -> Vec<u8> {
+        let mut d = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        d.extend(((2 + 12 + 2 + profile.len()) as u16).to_be_bytes());
+        d.extend(b"ICC_PROFILE\0");
+        d.extend([1, 1]);
+        d.extend(profile);
+        d.extend([0xFF, 0xD9]);
+        d
+    }
+
+    fn matrix_tags(
+        name: &str,
+        prim: [[f64; 3]; 3],
+        gamma_x256: u16,
+    ) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        vec![
+            (b"desc", desc_tag(name)),
+            (b"rXYZ", xyz_tag(prim[0])),
+            (b"gXYZ", xyz_tag(prim[1])),
+            (b"bXYZ", xyz_tag(prim[2])),
+            (b"rTRC", curv_gamma(gamma_x256)),
+            (b"gTRC", curv_gamma(gamma_x256)),
+            (b"bTRC", curv_gamma(gamma_x256)),
+        ]
+    }
+
+    fn identity_curves() -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            out.extend(b"curv");
+            out.extend([0; 4]);
+            out.extend(0u32.to_be_bytes());
+        }
+        out
+    }
+
+    /// mAB with caller-chosen stages present. Stage order in
+    /// the header is B, matrix, M, CLUT, A.
+    fn mab(stages: [bool; 5]) -> Vec<u8> {
+        let mut t = vec![0u8; 32];
+        t[0..4].copy_from_slice(b"mAB ");
+        t[8] = 3;
+        t[9] = 3;
+        let mut offsets = [0u32; 5];
+        for (i, present) in stages.iter().enumerate() {
+            if !present {
+                continue;
+            }
+            offsets[i] = t.len() as u32;
+            match i {
+                0 | 2 | 4 => t.extend(identity_curves()),
+                1 => {
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            let v: i32 = if r == c { 65536 } else { 0 };
+                            t.extend(v.to_be_bytes());
+                        }
+                    }
+                    t.extend([0; 12]);
+                }
+                _ => {
+                    let mut grid = [0u8; 16];
+                    grid[0] = 2;
+                    grid[1] = 2;
+                    grid[2] = 2;
+                    t.extend(grid);
+                    t.push(1);
+                    t.extend([0; 3]);
+                    t.extend([128u8; 24]);
+                }
+            }
+        }
+        for (i, off) in offsets.iter().enumerate() {
+            t[12 + i * 4..16 + i * 4].copy_from_slice(&off.to_be_bytes());
+        }
+        t
+    }
+
+    fn mab_profile(stages: [bool; 5]) -> Vec<u8> {
+        jpeg(&profile(
+            b"mntr",
+            b"RGB ",
+            b"XYZ ",
+            vec![(b"desc", desc_tag("mAB proof")), (b"A2B0", mab(stages))],
+        ))
+    }
+
+    #[test]
+    fn parametric_type4_parameter_order() {
+        // ICC.1 parametricType 4: params [g,a,b,c,d,e,f],
+        // Y=(aX+b)^g+e for X>=d, else Y=cX+f.
+        let mut t = b"para".to_vec();
+        t.extend([0; 4]);
+        t.extend(4u16.to_be_bytes());
+        t.extend([0; 2]);
+        for v in [2.0f64, 1.0, 0.0, 0.1, 0.5, 0.2, 0.3] {
+            t.extend(((v * 65536.0) as i32).to_be_bytes());
+        }
+        let trc = parse_trc(&t).expect("para type 4 parses");
+        assert!(
+            (trc.linearize(0.25) - 0.325).abs() < 1e-4,
+            "{}",
+            trc.linearize(0.25)
+        );
+        assert!(
+            (trc.linearize(0.75) - 0.7625).abs() < 1e-4,
+            "{}",
+            trc.linearize(0.75)
+        );
+        assert!(
+            (trc.linearize(0.5) - 0.45).abs() < 1e-4,
+            "{}",
+            trc.linearize(0.5)
+        );
+    }
+
+    #[test]
+    fn parametric_all_types_known_values() {
+        let para = |kind: u16, params: &[f64]| {
+            let mut t = b"para".to_vec();
+            t.extend([0; 4]);
+            t.extend(kind.to_be_bytes());
+            t.extend([0; 2]);
+            for v in params {
+                t.extend(((v * 65536.0) as i32).to_be_bytes());
+            }
+            parse_trc(&t).unwrap()
+        };
+        // Type 0: Y=X^g. Type 1: Y=(aX+b)^g for X>=-b/a else 0.
+        assert!((para(0, &[2.0]).linearize(0.5) - 0.25).abs() < 1e-4);
+        assert!((para(1, &[2.0, 1.0, 0.0]).linearize(0.5) - 0.25).abs() < 1e-4);
+        assert_eq!(para(1, &[2.0, 1.0, -0.5]).linearize(0.25), 0.0);
+        // Type 2: Y=(aX+b)^g+c. Type 3: piecewise at d.
+        assert!((para(2, &[2.0, 1.0, 0.0, 0.1]).linearize(0.5) - 0.35).abs() < 1e-4);
+        let t3 = para(3, &[2.0, 1.0, 0.0, 0.1, 0.5]);
+        assert!((t3.linearize(0.25) - 0.025).abs() < 1e-4);
+        assert!((t3.linearize(0.75) - 0.5625).abs() < 1e-4);
+    }
+
+    #[test]
+    fn srgb_primaries_with_linear_trc_must_convert() {
+        // sRGB primaries + gamma 1.0 is linear-light, not sRGB:
+        // passthrough would show mid gray far too dark.
+        let data = jpeg(&profile(
+            b"mntr",
+            b"RGB ",
+            b"XYZ ",
+            matrix_tags("Linear sRGB primaries", SRGB_PRIMARIES, 0x0100),
+        ));
+        let info = color_info(&data).unwrap();
+        assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
+        let (out, _) = apply_color_profile(&data, Image::new(1, 1, vec![0xFF80_8080]));
+        let gray = (out.pixels[0] >> 16) & 0xFF;
+        assert!(gray > 170, "linear 128 should brighten, got {gray}");
+    }
+
+    #[test]
+    fn srgb_name_with_lut_must_not_pass_through() {
+        // No primaries, name says sRGB, but an A2B0 LUT is the
+        // authoritative transform and must run.
+        let data = jpeg(&profile(
+            b"mntr",
+            b"RGB ",
+            b"XYZ ",
+            vec![
+                (b"desc", desc_tag("sRGB-ish LUT")),
+                (b"A2B0", mab([true, false, false, false, false])),
+            ],
+        ));
+        assert_eq!(
+            color_info(&data).unwrap().conversion,
+            Conversion::ConvertedToSrgb
+        );
+    }
+
+    #[test]
+    fn mab_illegal_stage_combinations_refused() {
+        // Legal: B; M+matrix+B; A+CLUT+B; A+CLUT+M+matrix+B.
+        for stages in [
+            [true, false, false, false, false],
+            [true, true, true, false, false],
+            [true, false, false, true, true],
+            [true, true, true, true, true],
+        ] {
+            assert_eq!(
+                color_info(&mab_profile(stages)).unwrap().conversion,
+                Conversion::ConvertedToSrgb,
+                "legal {stages:?}"
+            );
+        }
+        // Illegal: anything without B, A without CLUT, CLUT
+        // without A, matrix without M (or M without matrix).
+        for stages in [
+            [false, false, false, false, true],
+            [false, false, false, true, false],
+            [false, true, false, false, false],
+            [false, false, true, false, false],
+            [false, false, false, true, true],
+            [true, true, false, false, false],
+            [true, false, true, false, false],
+            [true, false, false, false, true],
+            [true, false, false, true, false],
+            [false, false, false, false, false],
+        ] {
+            assert_eq!(
+                color_info(&mab_profile(stages)).unwrap().conversion,
+                Conversion::NotConverted,
+                "illegal {stages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pcs_and_profile_class_validated() {
+        let p3 = [
+            [0.5151, 0.2412, -0.0011],
+            [0.2919, 0.6922, 0.0419],
+            [0.1572, 0.0666, 0.7841],
+        ];
+        for (class, pcs) in [
+            (b"mntr", b"CMYK"),
+            (b"mntr", b"RGB "),
+            (b"link", b"XYZ "),
+            (b"spac", b"XYZ "),
+            (b"nmcl", b"XYZ "),
+            (b"abst", b"Lab "),
+        ] {
+            let data = jpeg(&profile(
+                class,
+                b"RGB ",
+                pcs,
+                matrix_tags("Forged", p3, 0x0233),
+            ));
+            assert_eq!(
+                color_info(&data).unwrap().conversion,
+                Conversion::NotConverted,
+                "class {:?} pcs {:?}",
+                std::str::from_utf8(class),
+                std::str::from_utf8(pcs)
+            );
+        }
+        // Input/output/display classes with XYZ PCS convert.
+        for class in [b"mntr", b"scnr", b"prtr"] {
+            let data = jpeg(&profile(
+                class,
+                b"RGB ",
+                b"XYZ ",
+                matrix_tags("P3", p3, 0x0233),
+            ));
+            assert_eq!(
+                color_info(&data).unwrap().conversion,
+                Conversion::ConvertedToSrgb
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_icc_tags_are_ambiguous_not_first_wins() {
+        let p3_red = [0.5151, 0.2412, -0.0011];
+        let mut tags = matrix_tags("Dup", SRGB_PRIMARIES, 0x0233);
+        // Second rXYZ (P3 red) after the sRGB one: order must
+        // not decide passthrough vs conversion.
+        tags.push((b"rXYZ", xyz_tag(p3_red)));
+        let data = jpeg(&profile(b"mntr", b"RGB ", b"XYZ ", tags));
+        assert_eq!(
+            color_info(&data).unwrap().conversion,
+            Conversion::NotConverted
+        );
+        let img = Image::new(1, 1, vec![0xFF80_4020]);
+        let (out, _) = apply_color_profile(&data, img.clone());
+        assert_eq!(out.pixels, img.pixels);
+    }
+
+    #[test]
+    fn hostile_trc_parameters_refused() {
+        // Gamma 0 maps every value (incl. black) to 1.
+        assert!(parse_trc(&curv_gamma(0)).is_none());
+        // Absurd gamma.
+        assert!(parse_trc(&curv_gamma(0xFFFF)).is_none());
+        // Table claiming 65536 entries in a 12-byte tag.
+        let mut t = b"curv".to_vec();
+        t.extend([0; 4]);
+        t.extend(65536u32.to_be_bytes());
+        assert!(parse_trc(&t).is_none());
+        // Parametric with negative slope / negative gamma:
+        // powf of a negative base is NaN, not a conversion.
+        let para = |params: &[f64]| {
+            let mut t = b"para".to_vec();
+            t.extend([0; 4]);
+            t.extend(3u16.to_be_bytes());
+            t.extend([0; 2]);
+            for v in params {
+                t.extend(((v * 65536.0) as i32).to_be_bytes());
+            }
+            t
+        };
+        assert!(parse_trc(&para(&[-2.0, 1.0, 0.0, 0.1, 0.5])).is_none());
+        assert!(parse_trc(&para(&[2.0, -1.0, 0.0, 0.1, 0.5])).is_none());
+        assert!(parse_trc(&para(&[0.0, 1.0, 0.0, 0.1, 0.5])).is_none());
+    }
+
+    #[test]
+    fn mft_non_identity_matrix_refused() {
+        // lut16 with an R/B-swap matrix: for device-RGB input
+        // the spec mandates identity; applying it swaps hues.
+        let mut lut = b"mft2".to_vec();
+        lut.extend([0; 4]);
+        lut.extend([3, 3, 2, 0]);
+        // Matrix rows: (0,0,1) (0,1,0) (1,0,0).
+        for v in [0i32, 0, 65536, 0, 65536, 0, 65536, 0, 0] {
+            lut.extend(v.to_be_bytes());
+        }
+        lut.extend(2u16.to_be_bytes());
+        lut.extend(2u16.to_be_bytes());
+        for _ in 0..3 {
+            lut.extend(0u16.to_be_bytes());
+            lut.extend(65535u16.to_be_bytes());
+        }
+        lut.extend([0u8; 8 * 3 * 2]); // CLUT
+        for _ in 0..3 {
+            lut.extend(0u16.to_be_bytes());
+            lut.extend(65535u16.to_be_bytes());
+        }
+        assert!(parse_lut(&lut, false).is_none());
+    }
+
+    #[test]
+    fn mab_clut_extra_grid_dimensions_refused() {
+        // Grid bytes for channels 4..16 must be zero for RGB
+        // input; a nonzero byte declares a 4-D CLUT we would
+        // silently read as 3-D.
+        let mut t = mab([true, false, false, true, true]);
+        // Locate the CLUT stage via its header offset.
+        let clut_at = u32::from_be_bytes(t[24..28].try_into().unwrap()) as usize;
+        t[clut_at + 3] = 2;
+        assert!(parse_mab(&t, false).is_none());
+        // Stage offset pointing into the mAB header itself.
+        let mut t2 = mab([true, false, false, false, false]);
+        t2[12..16].copy_from_slice(&8u32.to_be_bytes());
+        assert!(parse_mab(&t2, false).is_none());
+    }
+
+    #[test]
+    fn webp_iccp_beyond_riff_size_ignored() {
+        let prof = tests::make_profile("sRGB", SRGB_PRIMARIES);
+        let mut webp = b"RIFF".to_vec();
+        // RIFF size declares only the WEBP tag: everything
+        // after is appended data, not part of the image.
+        webp.extend(4u32.to_le_bytes());
+        webp.extend(b"WEBP");
+        webp.extend(b"ICCP");
+        webp.extend((prof.len() as u32).to_le_bytes());
+        webp.extend(&prof);
+        assert!(extract_icc(&webp).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests2 {
+    use super::*;
+
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for (i, block) in raw.chunks(65_535).enumerate() {
+            let last = (i + 1) * 65_535 >= raw.len();
+            out.push(last as u8);
+            out.extend((block.len() as u16).to_le_bytes());
+            out.extend((!(block.len() as u16)).to_le_bytes());
+            out.extend(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in raw {
+            a = (a + byte as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        out.extend(((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out.extend(png_crc32(kind, body).to_be_bytes());
+    }
+
+    fn png_with_iccp(profile: &[u8], name: &[u8]) -> Vec<u8> {
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend(1u32.to_be_bytes());
+        ihdr.extend(1u32.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        let mut iccp = name.to_vec();
+        iccp.push(0);
+        iccp.push(0);
+        iccp.extend(zlib_stored(profile));
+        chunk(&mut png, b"iCCP", &iccp);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn png_iccp_strictness() {
+        let prof = tests::make_profile("sRGB", SRGB_PRIMARIES);
+        let png = png_with_iccp(&prof, b"profile");
+        assert_eq!(extract_icc(&png).unwrap().0, prof);
+        // Empty profile name.
+        assert!(extract_icc(&png_with_iccp(&prof, b"")).is_none());
+        // Corrupt iCCP CRC.
+        let mut bad = png.clone();
+        let at = bad.windows(4).position(|w| w == b"iCCP").unwrap();
+        bad[at + 10] ^= 0xFF;
+        assert!(extract_icc(&bad).is_none());
+        // Duplicate iCCP: splice a second chunk before IEND.
+        let mut dup = png[..png.len() - 12].to_vec();
+        let iccp_chunk = &png[8 + 25..png.len() - 12];
+        dup.extend(iccp_chunk);
+        dup.extend(&png[png.len() - 12..]);
+        assert!(extract_icc(&dup).is_none());
+        // iCCP after PLTE is out of order and ignored.
+        let mut late = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend(1u32.to_be_bytes());
+        ihdr.extend(1u32.to_be_bytes());
+        ihdr.extend([8, 3, 0, 0, 0]);
+        chunk(&mut late, b"IHDR", &ihdr);
+        chunk(&mut late, b"PLTE", &[0, 0, 0]);
+        let mut iccp = b"profile\0\0".to_vec();
+        iccp.extend(zlib_stored(&prof));
+        chunk(&mut late, b"iCCP", &iccp);
+        chunk(&mut late, b"IEND", &[]);
+        assert!(extract_icc(&late).is_none());
+    }
+
+    #[test]
+    fn profile_name_sanitized() {
+        let prof = tests::make_profile("Evil\nName\u{202E}gpj.esc\u{1b}[31m", SRGB_PRIMARIES);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        jpeg.extend(((2 + 12 + 2 + prof.len()) as u16).to_be_bytes());
+        jpeg.extend(b"ICC_PROFILE\0");
+        jpeg.extend([1, 1]);
+        jpeg.extend(&prof);
+        jpeg.extend([0xFF, 0xD9]);
+        let info = color_info(&jpeg).unwrap();
+        assert!(
+            !info.name.chars().any(|c| c.is_control()),
+            "{:?}",
+            info.name
+        );
+        assert!(!info.name.contains('\u{202E}'), "{:?}", info.name);
+        assert!(info.name.contains("Evil"), "{:?}", info.name);
+    }
+
+    #[test]
+    fn seeded_profile_mutations_consistent() {
+        // Mutated profiles: reported conversion and applied
+        // conversion must agree; passthrough/not-converted
+        // never touch pixels; names stay bounded and clean.
+        let prof = tests::make_profile(
+            "Display P3",
+            [
+                [0.5151, 0.2412, -0.0011],
+                [0.2919, 0.6922, 0.0419],
+                [0.1572, 0.0666, 0.7841],
+            ],
+        );
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let img = Image::new(2, 1, vec![0xFF80_4020, 0x7F10_2030]);
+        for _ in 0..800 {
+            let mut case = prof.clone();
+            for _ in 0..1 + next() % 5 {
+                let at = (next() as usize) % case.len();
+                case[at] = next() as u8;
+            }
+            // Keep the container framing and declared size
+            // valid so mutations hit profile semantics.
+            case[36..40].copy_from_slice(b"acsp");
+            let size = case.len() as u32;
+            case[0..4].copy_from_slice(&size.to_be_bytes());
+            let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE2];
+            jpeg.extend(((2 + 12 + 2 + case.len()) as u16).to_be_bytes());
+            jpeg.extend(b"ICC_PROFILE\0");
+            jpeg.extend([1, 1]);
+            jpeg.extend(&case);
+            jpeg.extend([0xFF, 0xD9]);
+            let Some(info) = color_info(&jpeg) else {
+                continue;
+            };
+            assert!(info.name.chars().count() <= 512);
+            assert!(!info.name.chars().any(|c| c.is_control()));
+            let (out, applied) = apply_color_profile(&jpeg, img.clone());
+            assert_eq!(applied.unwrap().conversion, info.conversion);
+            if info.conversion != Conversion::ConvertedToSrgb {
+                assert_eq!(out.pixels, img.pixels, "{info:?}");
+            }
+            // Alpha is never touched by colour conversion.
+            assert_eq!(out.pixels[1] >> 24, 0x7F);
+        }
     }
 }

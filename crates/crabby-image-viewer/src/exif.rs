@@ -179,7 +179,7 @@ struct Tiff<'a> {
 
 impl<'a> Tiff<'a> {
     fn u16(&self, off: usize) -> Option<u16> {
-        let b = self.data.get(off..off + 2)?;
+        let b = self.data.get(off..off.checked_add(2)?)?;
         Some(if self.le {
             u16::from_le_bytes([b[0], b[1]])
         } else {
@@ -187,7 +187,7 @@ impl<'a> Tiff<'a> {
         })
     }
     fn u32(&self, off: usize) -> Option<u32> {
-        let b = self.data.get(off..off + 4)?;
+        let b = self.data.get(off..off.checked_add(4)?)?;
         Some(if self.le {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else {
@@ -195,7 +195,7 @@ impl<'a> Tiff<'a> {
         })
     }
     fn u64(&self, off: usize) -> Option<u64> {
-        let b = self.data.get(off..off + 8)?;
+        let b = self.data.get(off..off.checked_add(8)?)?;
         Some(if self.le {
             u64::from_le_bytes(b.try_into().ok()?)
         } else {
@@ -1021,5 +1021,22 @@ mod chunk4_tests {
             let _ = parse_exif_fields(&d[..cut]);
             let _ = parse_orientation(&d[..cut]);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn bigtiff_ifd_offset_near_usize_max_no_panic() {
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend((u64::MAX - 3).to_le_bytes());
+        assert!(parse_orientation(&data).is_none());
+        assert!(parse_exif_fields(&data).is_empty());
     }
 }

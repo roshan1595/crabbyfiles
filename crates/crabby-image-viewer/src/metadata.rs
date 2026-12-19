@@ -150,31 +150,50 @@ pub(crate) fn tiff_tag_bytes(data: &[u8], want: u16, cap: usize) -> Option<Vec<u
         42 => (false, u32v(data.get(4..8)?)? as usize),
         43 => {
             // BigTIFF: offset size 8, reserved 0, u64 IFD offset.
-            if u16v(data.get(4..6)?)? != 8 {
+            if u16v(data.get(4..6)?)? != 8 || u16v(data.get(6..8)?)? != 0 {
                 return None;
             }
             (true, usize::try_from(u64v(data.get(8..16)?)?).ok()?)
         }
         _ => return None,
     };
+    // The IFD must lie inside the file, past the header.
+    // Checking this before any `ifd + n` arithmetic is what
+    // keeps a forged BigTIFF offset near usize::MAX from
+    // overflowing (panic in debug, wrap in release).
+    let header_len = if big { 16 } else { 8 };
+    if ifd < header_len || ifd >= data.len() {
+        return None;
+    }
     let (count, entry_len, inline_max) = if big {
         (
-            usize::try_from(u64v(data.get(ifd..ifd + 8)?)?).ok()?,
+            usize::try_from(u64v(data.get(ifd..ifd.checked_add(8)?)?)?).ok()?,
             20usize,
             8usize,
         )
     } else {
-        (u16v(data.get(ifd..ifd + 2)?)? as usize, 12usize, 4usize)
+        (
+            u16v(data.get(ifd..ifd.checked_add(2)?)?)? as usize,
+            12usize,
+            4usize,
+        )
     };
     if count > 4096 {
         return None;
     }
-    let entries_at = ifd + if big { 8 } else { 2 };
+    let entries_at = ifd.checked_add(if big { 8 } else { 2 })?;
+    let mut found: Option<Vec<u8>> = None;
     for i in 0..count {
         let at = entries_at.checked_add(i.checked_mul(entry_len)?)?;
-        let e = data.get(at..at + entry_len)?;
+        let e = data.get(at..at.checked_add(entry_len)?)?;
         if u16v(e)? != want {
             continue;
+        }
+        // A second entry for the same tag makes the payload
+        // ambiguous; first-wins would let entry order decide
+        // which ICC/XMP/IPTC the viewer believes.
+        if found.is_some() {
+            return None;
         }
         let ty = u16v(&e[2..4])?;
         let unit: usize = match ty {
@@ -193,18 +212,19 @@ pub(crate) fn tiff_tag_bytes(data: &[u8], want: u16, cap: usize) -> Option<Vec<u
         if total > cap {
             return None;
         }
-        if total <= inline_max {
+        found = Some(if total <= inline_max {
             let field = if big { &e[12..20] } else { &e[8..12] };
-            return Some(field[..total].to_vec());
-        }
-        let off = if big {
-            usize::try_from(u64v(&e[12..20])?).ok()?
+            field[..total].to_vec()
         } else {
-            u32v(&e[8..12])? as usize
-        };
-        return data.get(off..off.checked_add(total)?).map(|s| s.to_vec());
+            let off = if big {
+                usize::try_from(u64v(&e[12..20])?).ok()?
+            } else {
+                u32v(&e[8..12])? as usize
+            };
+            data.get(off..off.checked_add(total)?)?.to_vec()
+        });
     }
-    None
+    found
 }
 
 fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
@@ -1877,5 +1897,53 @@ mod chunk4_tests {
         let mut no_ihdr = vec![137, 80, 78, 71, 13, 10, 26, 10];
         no_ihdr.extend_from_slice(&png[8 + 25..]);
         assert!(strip_metadata(&no_ihdr, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn bigtiff_ifd_offset_near_usize_max_refused_not_panic() {
+        // IFD offset usize::MAX-6: `ifd + 8` overflows in
+        // debug builds and wraps in release.
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend((u64::MAX - 6).to_le_bytes());
+        assert!(tiff_tag_bytes(&data, 34675, 1024).is_none());
+        assert!(tiff_tag_bytes(&data, 700, 1024).is_none());
+        // Offset into the BigTIFF header itself.
+        let mut data2 = data.clone();
+        data2[8..16].copy_from_slice(&8u64.to_le_bytes());
+        assert!(tiff_tag_bytes(&data2, 34675, 1024).is_none());
+        // Nonzero reserved field is not a BigTIFF header.
+        let mut data3 = data.clone();
+        data3[6..8].copy_from_slice(&1u16.to_le_bytes());
+        data3[8..16].copy_from_slice(&16u64.to_le_bytes());
+        data3.extend(0u64.to_le_bytes());
+        assert!(tiff_tag_bytes(&data3, 34675, 1024).is_none());
+    }
+
+    #[test]
+    fn duplicate_tiff_metadata_tag_ambiguous() {
+        // Two 34675 (ICC) entries with different payloads:
+        // first-wins would make colour depend on entry order.
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(42u16.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend(2u16.to_le_bytes()); // two entries
+        for payload in [b"AAAA", b"BBBB"] {
+            data.extend(34675u16.to_le_bytes());
+            data.extend(7u16.to_le_bytes()); // UNDEFINED
+            data.extend(4u32.to_le_bytes());
+            data.extend(payload);
+        }
+        data.extend(0u32.to_le_bytes());
+        assert!(tiff_tag_bytes(&data, 34675, 1024).is_none());
     }
 }

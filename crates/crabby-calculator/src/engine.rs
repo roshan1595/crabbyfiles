@@ -74,13 +74,16 @@ impl AngleMode {
     }
     fn to_rad(self, v: f64) -> f64 {
         match self {
-            AngleMode::Deg => v * std::f64::consts::PI / 180.0,
+            // Ratio first: `v * PI / 180` overflows for
+            // |v| > ~5.7e306 even though the radian value is
+            // comfortably finite (rad(1e308) ~ 1.7e306).
+            AngleMode::Deg => v * (std::f64::consts::PI / 180.0),
             AngleMode::Rad => v,
         }
     }
     fn from_rad(self, v: f64) -> f64 {
         match self {
-            AngleMode::Deg => v * 180.0 / std::f64::consts::PI,
+            AngleMode::Deg => v * (180.0 / std::f64::consts::PI),
             AngleMode::Rad => v,
         }
     }
@@ -241,12 +244,12 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                         seen_dot = true;
                         i += 1;
                     } else if (d == 'e' || d == 'E')
-                        && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit() || *n == '+' || *n == '-')
+                        && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit() || *n == '+' || *n == '-' || *n == '−')
                         && i > start
                     {
                         // Scientific notation; only when digits follow.
                         let mut j = i + 1;
-                        if matches!(chars.get(j), Some('+') | Some('-')) {
+                        if matches!(chars.get(j), Some('+') | Some('-') | Some('−')) {
                             j += 1;
                         }
                         if matches!(chars.get(j), Some(n) if n.is_ascii_digit()) {
@@ -260,7 +263,22 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                         break;
                     }
                 }
-                let text: String = chars[start..i].iter().filter(|c| **c != ',').collect();
+                // `0x10` is a hex literal in every other
+                // notation; here `x` is multiplication, so it
+                // would silently evaluate as `0 * 10 = 0`.
+                // Refuse the prefix rather than erase the
+                // digits (programmer mode does hex).
+                if chars[start..i] == ['0']
+                    && matches!(chars.get(i), Some('x') | Some('X'))
+                    && matches!(chars.get(i + 1), Some(d) if d.is_ascii_hexdigit())
+                {
+                    return Err(CalcError::UnexpectedChar('x', i));
+                }
+                let text: String = chars[start..i]
+                    .iter()
+                    .filter(|c| **c != ',')
+                    .map(|c| if *c == '−' { '-' } else { *c })
+                    .collect();
                 let value: f64 = text
                     .parse()
                     .map_err(|_| CalcError::UnexpectedChar(c, start))?;
@@ -443,7 +461,12 @@ impl Parser {
             "apery" => return Ok(1.202_056_903_159_594_2),
             "x" => {
                 if let Some(v) = self.var_x {
-                    return Ok(v);
+                    // The finite-intermediate invariant starts
+                    // here: a non-finite x must not be laundered
+                    // back into range by min/max (f64::min/max
+                    // ignore NaN), nor reach median's sort or
+                    // clamp's bounds, which panic on NaN.
+                    return checked(v);
                 }
             }
             _ => {}
@@ -669,7 +692,25 @@ pub fn is_function(name: &str) -> bool {
 /// Map an `applied` module `Option` into the engine's typed
 /// errors: `None` there means domain/overflow, never a value.
 fn applied_fn(name: &str, x: f64, value: Option<f64>) -> Result<f64, CalcError> {
-    value.ok_or_else(|| CalcError::Domain(format!("{name}({x}) is undefined there")))
+    // Belt and braces: the library modules guard finiteness
+    // themselves, but a `Some(inf)`/`Some(NaN)` must never
+    // bypass the engine's finite-result invariant just because
+    // this arm returns early.
+    match value {
+        Some(v) if v.is_finite() => Ok(v),
+        Some(v) if v.is_infinite() => Err(CalcError::Overflow),
+        _ => Err(CalcError::Domain(format!("{name}({x}) is undefined there"))),
+    }
+}
+
+/// Exact trig pole in degree mode: `tan(90)`, `csc(180)` and
+/// friends are undefined by convention even though the f64
+/// radian conversion lands a hair off the pole. Near-pole
+/// angles that are not exact multiples are *not* poles —
+/// `csc(1e-16)` in radians is 1e16, a finite value the old
+/// absolute `1e-15` denominator threshold erased.
+fn deg_pole(mode: AngleMode, x: f64, poles: &[f64]) -> bool {
+    mode == AngleMode::Deg && poles.contains(&x.rem_euclid(360.0))
 }
 
 fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError> {
@@ -678,7 +719,7 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         "cos" => mode.to_rad(x).cos(),
         "tan" => {
             let r = mode.to_rad(x);
-            if r.cos().abs() < 1e-15 {
+            if deg_pole(mode, x, &[90.0, 270.0]) || r.cos() == 0.0 {
                 return Err(CalcError::Domain("tan is undefined there".into()));
             }
             r.tan()
@@ -758,21 +799,21 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         }
         "sec" => {
             let c = mode.to_rad(x).cos();
-            if c.abs() < 1e-15 {
+            if deg_pole(mode, x, &[90.0, 270.0]) || c == 0.0 {
                 return Err(CalcError::Domain("sec is undefined there".into()));
             }
             1.0 / c
         }
         "csc" => {
             let s = mode.to_rad(x).sin();
-            if s.abs() < 1e-15 {
+            if deg_pole(mode, x, &[0.0, 180.0]) || s == 0.0 {
                 return Err(CalcError::Domain("csc is undefined there".into()));
             }
             1.0 / s
         }
         "cot" => {
             let r = mode.to_rad(x);
-            if r.sin().abs() < 1e-15 {
+            if deg_pole(mode, x, &[0.0, 180.0]) || r.sin() == 0.0 {
                 return Err(CalcError::Domain("cot is undefined there".into()));
             }
             r.cos() / r.sin()
@@ -823,11 +864,17 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             x.ln_1p()
         }
         "erf" => erf(x),
-        "erfc" => 1.0 - erf(x),
+        "erfc" => erfc(x),
         // Normalised sinc: sin(pi x)/(pi x), sinc(0) = 1.
         "sinc" => {
             if x == 0.0 {
                 1.0
+            } else if x.abs() >= 9_007_199_254_740_992.0 {
+                // Every f64 this large is an integer, so
+                // sin(pi x) is exactly 0 — and pi * x would
+                // overflow to inf for |x| > ~5.7e307, turning
+                // sinc(1e308) into NaN instead of 0.
+                0.0
             } else {
                 let px = std::f64::consts::PI * x;
                 px.sin() / px
@@ -853,7 +900,22 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
                     "harmonic needs an integer n in [0, 10000000]".into(),
                 ));
             }
-            return applied_fn(name, x, crate::applied::harmonic_number(x as u64, 1.0));
+            // Euler-Maclaurin past n = 1000: the library's
+            // direct sum loops 10^7 powf calls for
+            // harmonic(10000000), a CPU lever in a single
+            // expression, and accumulates more rounding error
+            // than the asymptotic series (error < 1e-24 at
+            // n = 1000, shrinking as n^-8).
+            let n = x;
+            let value = if n <= 1000.0 {
+                (1..=(n as u64)).rev().map(|k| 1.0 / k as f64).sum()
+            } else {
+                let inv = 1.0 / n;
+                let inv2 = inv * inv;
+                n.ln() + std::f64::consts::EULER_GAMMA + 0.5 * inv
+                    - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
+            };
+            return applied_fn(name, x, Some(value));
         }
         // Leap-19 special functions: the library returns None
         // outside each documented domain (Airy series |x| <= 12,
@@ -873,8 +935,8 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         "eta" => return applied_fn(name, x, crate::leap19::dirichlet_eta(x)),
         "ellipk" => return applied_fn(name, x, crate::leap19::elliptic_k(x)),
         "ellipe" => return applied_fn(name, x, crate::leap19::elliptic_e(x)),
-        "deg" => x * 180.0 / std::f64::consts::PI,
-        "rad" => x * std::f64::consts::PI / 180.0,
+        "deg" => x * (180.0 / std::f64::consts::PI),
+        "rad" => x * (std::f64::consts::PI / 180.0),
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -938,25 +1000,176 @@ fn choose(name: &str, n: i64, r: i64, permute: bool) -> Result<f64, CalcError> {
     Ok(acc)
 }
 
-/// Neumaier-compensated sum with halving on overflow
-/// (mirrors analysis): cancellation back into range is exact
-/// where a naive sum overflows or loses small terms.
-fn compensated_sum(values: &[f64]) -> f64 {
-    let (mut sum, mut comp) = (0.0f64, 0.0f64);
-    for v in values {
-        let t = sum + v;
-        if !t.is_finite() && sum.is_finite() && v.is_finite() {
-            let halved: Vec<f64> = values.iter().map(|x| x / 2.0).collect();
-            return compensated_sum(&halved) * 2.0;
-        }
-        if sum.abs() >= v.abs() {
-            comp += (sum - t) + v;
-        } else {
-            comp += (v - t) + sum;
-        }
-        sum = t;
+/// Correctly-rounded exact sum of finite values.
+///
+/// A fixed-point accumulator in units of the smallest
+/// subnormal (2^-1074) holds every f64 exactly: 36 limbs of
+/// two's-complement cover the full exponent range plus carry
+/// headroom for the 64-argument cap. The previous
+/// Neumaier-with-halving scheme lost subnormal terms whenever
+/// an intermediate overflow forced a halving pass
+/// (`sum(1.7e308, 5e-324, 1.7e308, -1.7e308, -1.7e308)` came
+/// back 0 instead of 5e-324), and a naive sum loses small
+/// terms to cancellation (`sum(1e308, -1e308, 1)`).
+/// Overflow past the finite range returns infinity, which
+/// callers turn into a typed Overflow; underflow rounds to
+/// the nearest subnormal (ties to even), like hardware.
+fn exact_sum(values: &[f64]) -> f64 {
+    const LIMBS: usize = 36;
+    let mut acc = [0u64; LIMBS];
+    // IEEE signed zero: (-0) + (-0) is -0.
+    if !values.is_empty() && values.iter().all(|v| *v == 0.0 && v.is_sign_negative()) {
+        return -0.0;
     }
-    sum + comp
+    for &v in values {
+        if v == 0.0 {
+            continue;
+        }
+        debug_assert!(v.is_finite());
+        let bits = v.to_bits();
+        let negative = bits >> 63 != 0;
+        let exp_field = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        // Mantissa and shift in units of 2^-1074: normals are
+        // (2^52 + frac) * 2^(exp_field - 1), subnormals are
+        // frac * 2^0.
+        let (mantissa, shift) = if exp_field == 0 {
+            (frac, 0usize)
+        } else {
+            (frac | (1u64 << 52), exp_field - 1)
+        };
+        let word = shift / 64;
+        let bit = shift % 64;
+        // Add (or subtract, for negative values) the shifted
+        // mantissa with carry/borrow propagation.
+        let lo = mantissa << bit;
+        let hi = if bit == 0 { 0 } else { mantissa >> (64 - bit) };
+        let mut carry = 0u128;
+        for (i, limb) in acc.iter_mut().enumerate().skip(word) {
+            let addend = match i - word {
+                0 => lo,
+                1 => hi,
+                _ => 0,
+            };
+            if negative {
+                let sub = addend as u128 + carry;
+                let cur = *limb as u128;
+                *limb = cur.wrapping_sub(sub) as u64;
+                carry = u128::from(cur < sub);
+            } else {
+                let total = *limb as u128 + addend as u128 + carry;
+                *limb = total as u64;
+                carry = total >> 64;
+            }
+            if i - word >= 2 && carry == 0 {
+                break;
+            }
+        }
+    }
+    // Sign from the top limb; work with the magnitude.
+    let negative = acc[LIMBS - 1] >> 63 != 0;
+    if negative {
+        let mut carry = 1u128;
+        for limb in acc.iter_mut() {
+            let total = (!*limb) as u128 + carry;
+            *limb = total as u64;
+            carry = total >> 64;
+        }
+    }
+    let sign_bit = if negative { 1u64 << 63 } else { 0 };
+    // Highest set bit of the magnitude.
+    let mut top: Option<usize> = None;
+    for (i, limb) in acc.iter().enumerate().rev() {
+        if *limb != 0 {
+            top = Some(i * 64 + (63 - limb.leading_zeros() as usize));
+            break;
+        }
+    }
+    let Some(top) = top else {
+        return 0.0;
+    };
+    if top < 52 {
+        // Exact subnormal (magnitude is already in units of
+        // the smallest subnormal).
+        return f64::from_bits(sign_bit | acc[0]);
+    }
+    // Normal range: keep the top 53 bits, round to nearest,
+    // ties to even, using the dropped remainder.
+    let shift = top - 52;
+    let word = shift / 64;
+    let bit = shift % 64;
+    let mut kept = acc[word] >> bit;
+    if bit != 0 && word + 1 < LIMBS {
+        kept |= acc[word + 1] << (64 - bit);
+    }
+    // Remainder comparison against the halfway point.
+    let mut cmp_half = core::cmp::Ordering::Less;
+    if shift > 0 {
+        let half_word = (shift - 1) / 64;
+        let half_bit = (shift - 1) % 64;
+        let half_set = acc[half_word] >> half_bit & 1 == 1;
+        let below_set = acc[..half_word].iter().any(|l| *l != 0)
+            || (half_bit > 0 && acc[half_word] & ((1u64 << half_bit) - 1) != 0);
+        cmp_half = match (half_set, below_set) {
+            (false, _) => core::cmp::Ordering::Less,
+            (true, true) => core::cmp::Ordering::Greater,
+            (true, false) => core::cmp::Ordering::Equal,
+        };
+    }
+    let mut exponent = top as i64 - 1074;
+    if cmp_half == core::cmp::Ordering::Greater
+        || (cmp_half == core::cmp::Ordering::Equal && kept & 1 == 1)
+    {
+        kept += 1;
+        if kept >> 53 != 0 {
+            kept >>= 1;
+            exponent += 1;
+        }
+    }
+    if exponent > 1023 {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    debug_assert!(exponent >= -1022);
+    let exp_field = (exponent + 1023) as u64;
+    f64::from_bits(sign_bit | (exp_field << 52) | (kept & ((1u64 << 52) - 1)))
+}
+
+/// `v * 2^k` for any k in the f64 exponent range, computed in
+/// chunks so the scale factor itself never over/underflows.
+/// Exact unless the result overflows to infinity or underflows
+/// into the subnormals, where it rounds like hardware.
+fn scalbn(v: f64, k: i32) -> f64 {
+    let mut out = v;
+    let mut rest = k;
+    while rest != 0 {
+        let step = rest.clamp(-1000, 1000);
+        out *= f64::from_bits(((1023 + step) as u64) << 52);
+        rest -= step;
+        if out == 0.0 || !out.is_finite() {
+            break;
+        }
+    }
+    out
+}
+
+/// Decompose a finite non-zero value into `(mantissa, exp)`
+/// with `v = mantissa * 2^exp` and mantissa in [1, 2).
+fn frexp(v: f64) -> (f64, i32) {
+    debug_assert!(v.is_finite() && v != 0.0);
+    let bits = v.to_bits();
+    let exp_field = ((bits >> 52) & 0x7ff) as i32;
+    if exp_field == 0 {
+        // Subnormal: scale into the normal range first (exact
+        // for every subnormal), then decompose.
+        let (m, e) = frexp(v * f64::from_bits(1087u64 << 52));
+        return (m, e - 64);
+    }
+    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (mantissa, exp_field - 1023)
 }
 
 fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64, CalcError> {
@@ -1055,46 +1268,81 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             v
         }
         "sum" | "mean" | "avg" => {
-            // Neumaier-compensated summation: cancelling huge
-            // terms do not swallow small ones
-            // (sum(1e308,-1e308,1) is 1), and mean divides
-            // first so mean(1e308,1e308) is 1e308.
+            // Exact summation: cancelling huge terms do not
+            // swallow small ones (sum(1e308,-1e308,1) is 1),
+            // subnormal terms survive (mean(5e-324,5e-324) is
+            // 5e-324, not 0 from dividing first), and the mean
+            // only divides first when the exact sum itself
+            // overflows (mean(1e308,1e308) is 1e308).
+            let total = exact_sum(args);
             if name == "sum" {
-                compensated_sum(args)
+                total
+            } else if total.is_finite() {
+                total / args.len() as f64
             } else {
                 let n = args.len() as f64;
-                compensated_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>())
+                exact_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>())
             }
         }
         "product" => {
             if args.contains(&0.0) {
-                0.0
-            } else {
-                // Log-space magnitude: intermediate overflow /
-                // underflow that cancels back into range
-                // (product(1e308,10,1e-308) = 10) is computed.
-                let sign = if args.iter().filter(|a| **a < 0.0).count() % 2 == 1 {
-                    -1.0
+                // Signed zero: product(-0, 5) is -0.
+                let negatives = args.iter().filter(|a| a.is_sign_negative()).count();
+                if negatives % 2 == 1 {
+                    -0.0
                 } else {
-                    1.0
-                };
-                let ln_mag: f64 = args.iter().map(|a| a.abs().ln()).sum();
-                if ln_mag > f64::MAX.ln() {
-                    return Err(CalcError::Overflow);
+                    0.0
                 }
-                sign * ln_mag.exp()
+            } else {
+                // Mantissa/exponent accumulation: intermediate
+                // overflow/underflow that cancels back into
+                // range (product(1e308,10,1e-308) = 10) is
+                // computed, and exact products stay exact —
+                // the old log/exp route returned
+                // product(2,3) = 6.000000000000001 and was off
+                // by ~1e5 on product(123456789,987654321).
+                let mut sign = 1.0f64;
+                let mut mantissa = 1.0f64;
+                let mut exponent: i32 = 0;
+                for &a in args {
+                    if a < 0.0 {
+                        sign = -sign;
+                    }
+                    let (m, e) = frexp(a.abs());
+                    mantissa *= m;
+                    exponent += e;
+                    if mantissa >= 2.0 {
+                        // Renormalise; mantissa < 4 here, so one
+                        // halving (exact) restores [1, 2).
+                        mantissa /= 2.0;
+                        exponent += 1;
+                    }
+                }
+                sign * scalbn(mantissa, exponent)
             }
         }
         "median" => {
             let mut sorted = args.to_vec();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            // total_cmp, not partial_cmp().unwrap(): args are
+            // finite by the engine invariant, but a sort must
+            // never be a panic site if that ever changes.
+            sorted.sort_by(|a, b| a.total_cmp(b));
             let mid = sorted.len() / 2;
             if sorted.len() % 2 == 1 {
                 sorted[mid]
             } else {
-                // Halve before adding: median(1e308, 1e308)
-                // must not overflow through the sum.
-                sorted[mid - 1] / 2.0 + sorted[mid] / 2.0
+                // Add first when it cannot overflow (halving
+                // first erases subnormals:
+                // median(5e-324,5e-324) was 0); halve first
+                // only for same-sign huge pairs
+                // (median(1e308,1e308) must not overflow).
+                let (lo, hi) = (sorted[mid - 1], sorted[mid]);
+                let total = lo + hi;
+                if total.is_finite() {
+                    total / 2.0
+                } else {
+                    lo / 2.0 + hi / 2.0
+                }
             }
         }
         "clamp" => match args {
@@ -1141,19 +1389,35 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
         }
         "beta" => {
             let (a, b) = two(name)?;
-            return crate::applied::beta_function(a, b)
-                .ok_or_else(|| CalcError::Domain("beta needs positive arguments".into()));
+            if !(a > 0.0 && b > 0.0) {
+                return Err(CalcError::Domain("beta needs positive arguments".into()));
+            }
+            // In-domain but unrepresentable (beta(5e-324,1)
+            // is ~2e323) is Overflow, not a domain error.
+            return match crate::applied::beta_function(a, b) {
+                Some(v) if v.is_finite() => Ok(v),
+                _ => Err(CalcError::Overflow),
+            };
         }
         "gammainc" => {
             let (a, x) = two(name)?;
+            if !(a > 0.0 && x >= 0.0) {
+                return Err(CalcError::Domain("gammainc needs a > 0 and x >= 0".into()));
+            }
             return crate::applied::regularized_gamma_p(a, x)
-                .ok_or_else(|| CalcError::Domain("gammainc needs a > 0 and x >= 0".into()));
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| CalcError::Domain("gammainc is undefined there".into()));
         }
         "ibeta" => match args {
             [x, a, b] => {
-                return crate::applied::regularized_incomplete_beta(*x, *a, *b).ok_or_else(|| {
-                    CalcError::Domain("ibeta needs x in [0, 1] and a, b > 0".into())
-                });
+                if !(0.0..=1.0).contains(x) || !(*a > 0.0 && *b > 0.0) {
+                    return Err(CalcError::Domain(
+                        "ibeta needs x in [0, 1] and a, b > 0".into(),
+                    ));
+                }
+                return crate::applied::regularized_incomplete_beta(*x, *a, *b)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| CalcError::Domain("ibeta is undefined there".into()));
             }
             _ => {
                 return Err(CalcError::WrongArity(format!(
@@ -1170,7 +1434,24 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                 ));
             }
             let factor = 10f64.powi(places as i32);
-            (x * factor).round() / factor
+            let scaled = x * factor;
+            if !scaled.is_finite() {
+                // |x| is so large that its ulp dwarfs the
+                // rounding quantum: rounding to 15 decimal
+                // places of 1e308 is the identity, not
+                // Overflow through x * 1e15.
+                x
+            } else {
+                let rounded = scaled.round() / factor;
+                // Rounding up at the very top of the range can
+                // spill past MAX; the nearest representable
+                // value to the rounded result is x itself.
+                if rounded.is_finite() {
+                    rounded
+                } else {
+                    x
+                }
+            }
         }
         "pctchange" => {
             let (old, new) = two(name)?;
@@ -1180,6 +1461,11 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             (new - old) / old.abs() * 100.0
         }
         "lerp" => match args {
+            // Equal endpoints interpolate to themselves for
+            // any t (lerp(5,5,1e308) was inf - inf = NaN);
+            // exact endpoints stay exact.
+            [a, b, t] if a == b || *t == 0.0 => *a,
+            [_, b, t] if *t == 1.0 => *b,
             [a, b, t] => a * (1.0 - t) + b * t,
             _ => {
                 return Err(CalcError::WrongArity(format!(
@@ -1189,31 +1475,46 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             }
         },
         "variance" | "var" | "stdev" | "sd" => {
-            // Population variance/sd, scaled so stdev of huge
-            // cancelling values stays finite when it should.
-            let n = args.len() as f64;
-            let mean = compensated_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>());
-            let scale = args.iter().map(|a| (a - mean).abs()).fold(0.0f64, f64::max);
-            if scale == 0.0 {
+            // Population variance/sd. Scale by a power of two
+            // (exact) based on the largest magnitude *before*
+            // forming deviations: the old deviation-based
+            // scale itself overflowed for three huge values
+            // (stdev(1.7e308,-1.7e308,1.7e308): the deviation
+            // of the negative value from the mean is -inf, so
+            // the scale was inf and the result NaN, although
+            // the true stdev ~1.6e308 is finite).
+            let max_abs = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
+            if max_abs == 0.0 {
                 0.0
             } else {
-                let scaled_var = compensated_sum(
-                    &args
+                let (_, scale_exp) = frexp(max_abs);
+                let scaled: Vec<f64> = args.iter().map(|a| scalbn(*a, -scale_exp)).collect();
+                let n = args.len() as f64;
+                let mean = exact_sum(&scaled) / n;
+                let scaled_var = exact_sum(
+                    &scaled
                         .iter()
-                        .map(|a| ((a - mean) / scale).powi(2) / n)
+                        .map(|a| (a - mean).powi(2))
                         .collect::<Vec<_>>(),
-                );
+                ) / n;
                 if name == "stdev" || name == "sd" {
-                    scale * scaled_var.sqrt()
+                    scalbn(scaled_var.sqrt(), scale_exp)
                 } else {
-                    scale * scale * scaled_var
+                    // Chunked rescale: scale_exp * 2 can pass
+                    // the exponent range while the variance
+                    // itself is still finite.
+                    scalbn(scaled_var, scale_exp.saturating_mul(2))
                 }
             }
         }
         "mode" => {
             let modes = crate::applied::mode_values(args)
                 .ok_or_else(|| CalcError::Domain("mode needs values".into()))?;
-            modes[0]
+            // Never index blindly: an empty mode list is a
+            // domain error, not a panic.
+            *modes
+                .first()
+                .ok_or_else(|| CalcError::Domain("mode needs values".into()))?
         }
         "range" => {
             let lo = args.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1229,8 +1530,22 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             if args.contains(&0.0) {
                 0.0
             } else {
-                let n = args.len() as f64;
-                compensated_sum(&args.iter().map(|a| a.ln() / n).collect::<Vec<_>>()).exp()
+                // Mantissa/exponent route: exact for powers of
+                // two (geomean(2,8) is 4) and subnormals
+                // survive (geomean(5e-324,5e-324) is 5e-324,
+                // where exp(mean(ln)) underflows to 0).
+                let mut mantissa_prod = 1.0f64;
+                let mut exponent_sum: i64 = 0;
+                for &a in args {
+                    let (m, e) = frexp(a);
+                    mantissa_prod *= m;
+                    exponent_sum += e as i64;
+                }
+                let n = args.len() as i64;
+                let root = mantissa_prod.powf(1.0 / n as f64);
+                let q = exponent_sum.div_euclid(n);
+                let r = exponent_sum.rem_euclid(n);
+                scalbn(root * (2.0f64).powf(r as f64 / n as f64), q as i32)
             }
         }
         "harmmean" => {
@@ -1239,13 +1554,23 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     "harmmean is undefined when a value is zero".into(),
                 ));
             }
-            let recip_sum = compensated_sum(&args.iter().map(|a| 1.0 / a).collect::<Vec<_>>());
+            // Scale reciprocals by the smallest-magnitude
+            // value: 1/a overflows for subnormal a, turning
+            // harmmean(5e-324,5e-324) into n/inf = 0.
+            // harmmean = n*s / sum(s/a) with s that value;
+            // divide before multiplying so huge s cannot
+            // overflow through n*s either.
+            let s = *args
+                .iter()
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or(&1.0);
+            let recip_sum = exact_sum(&args.iter().map(|a| s / a).collect::<Vec<_>>());
             if recip_sum == 0.0 {
                 return Err(CalcError::Domain(
                     "harmmean is undefined when reciprocals cancel".into(),
                 ));
             }
-            args.len() as f64 / recip_sum
+            (args.len() as f64 / recip_sum) * s
         }
         "rms" => {
             let scale = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
@@ -1254,13 +1579,8 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             } else {
                 let n = args.len() as f64;
                 scale
-                    * compensated_sum(
-                        &args
-                            .iter()
-                            .map(|a| (a / scale).powi(2) / n)
-                            .collect::<Vec<_>>(),
-                    )
-                    .sqrt()
+                    * (exact_sum(&args.iter().map(|a| (a / scale).powi(2)).collect::<Vec<_>>()) / n)
+                        .sqrt()
             }
         }
         // Leap-18/19/20 two/three-argument functions. Degree
@@ -1527,7 +1847,11 @@ fn pollard_rho(n: u64) -> Option<u64> {
         return Some(2);
     }
     for c in 1..=64u64 {
-        let f = |v: u64| (mulmod_u64(v, v, n) + c) % n;
+        // u128 addition: mulmod can return n-1, and n can be
+        // within c of u64::MAX for semiprimes near 2^64, where
+        // `mulmod + c` overflows u64 (panic in debug, wrap to
+        // a wrong polynomial in release).
+        let f = |v: u64| ((mulmod_u64(v, v, n) as u128 + c as u128) % n as u128) as u64;
         let (mut y, mut r, mut q) = (2u64, 1u64, 1u64);
         let (mut x, mut ys) = (0u64, 0u64);
         let mut g = 1u64;
@@ -1808,18 +2132,33 @@ fn number_theory_function(name: &str, x: f64) -> Result<f64, CalcError> {
     }
 }
 
-/// Error function, Abramowitz-Stegun 7.1.26
-/// (|error| <= 1.5e-7), odd extension for negatives.
+/// Abramowitz-Stegun 7.1.26 kernel: `erfc(x)` for x >= 0
+/// directly (|error| <= 1.5e-7 absolute, and the relative
+/// error stays sane far into the tail where `1 - erf(x)`
+/// cancels to exactly 0 — erfc(6) is 2.15e-17, not 0).
+fn erfc_nonneg(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
+        + 0.254_829_592)
+        * t
+        * (-x * x).exp()
+}
+
+/// Error function, Abramowitz-Stegun 7.1.26, odd extension
+/// for negatives, clamped to its mathematical range.
 fn erf(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-x * x).exp();
-    sign * y
+    (sign * (1.0 - erfc_nonneg(x.abs()))).clamp(-1.0, 1.0)
+}
+
+/// Complementary error function in [0, 2], computed from the
+/// tail formula rather than by cancelling `1 - erf(x)`.
+fn erfc(x: f64) -> f64 {
+    if x >= 0.0 {
+        erfc_nonneg(x).clamp(0.0, 2.0)
+    } else {
+        (2.0 - erfc_nonneg(-x)).clamp(0.0, 2.0)
+    }
 }
 
 /// Log-gamma for x > 0 (Lanczos, same coefficients as
@@ -1827,8 +2166,18 @@ fn erf(x: f64) -> f64 {
 /// complex branch. Lets factorials past f64 range stay
 /// representable in log space.
 pub fn lgamma(x: f64) -> Result<f64, CalcError> {
-    if x <= 0.0 {
+    if x.is_nan() || x <= 0.0 {
         return Err(CalcError::Domain("lgamma needs a positive value".into()));
+    }
+    if x.is_infinite() {
+        return Err(CalcError::Overflow);
+    }
+    if x < 0.5 {
+        // Recurrence Gamma(x+1) = x*Gamma(x): the Lanczos sum
+        // has a 676/(x) term that overflows for subnormal x,
+        // reporting Overflow for lgamma(5e-324) ~ 744.44,
+        // a comfortably finite value.
+        return Ok(lgamma(x + 1.0)? - x.ln());
     }
     const C: [f64; 9] = [
         0.999_999_999_999_809_9,
@@ -1924,10 +2273,120 @@ pub fn evaluate_with_x(input: &str, mode: AngleMode, x: f64) -> Result<f64, Calc
     evaluate_inner(input, mode, Some(x))
 }
 
+/// Recursion budget for the recursive-descent parser, in
+/// nesting levels (parentheses plus unary/power/bare-function
+/// chains). The agent facade caps expressions at 64, but the
+/// engine is also reachable directly (GUI expression line,
+/// graphing), where `((((...` thousands deep would overflow
+/// the stack and abort the process instead of erroring.
+pub const MAX_EXPRESSION_DEPTH: usize = 128;
+
+/// Estimate parser recursion depth from the token stream:
+/// parenthesis nesting plus, per level, the longest run of
+/// recursive constructs. Binary operators and commas unwind
+/// the current run, so long flat expressions stay shallow.
+/// Conservative: malformed input may over-estimate.
+///
+/// The per-level runs are tracked as a running sum (kept in
+/// sync on every push/pop/increment/reset below) rather than
+/// re-summed per token, and the scan returns as soon as the
+/// depth exceeds `MAX_EXPRESSION_DEPTH` — the only caller
+/// checks `> MAX_EXPRESSION_DEPTH`, so the exact depth past
+/// the cap does not matter. Without this, the guard itself
+/// was quadratic on exactly the input it exists to reject
+/// (`"(".repeat(1_000_000)`).
+fn token_recursion_depth(toks: &[Tok]) -> usize {
+    // Set the innermost level's run, adjusting the running sum.
+    fn set_last(levels: &mut [usize], levels_sum: &mut usize, value: usize) {
+        let last = levels.last_mut().unwrap();
+        *levels_sum = *levels_sum - *last + value;
+        *last = value;
+    }
+    // Extend the innermost level's run by one.
+    fn bump_last(levels: &mut [usize], levels_sum: &mut usize) {
+        *levels.last_mut().unwrap() += 1;
+        *levels_sum += 1;
+    }
+
+    let mut levels: Vec<usize> = vec![0];
+    // Invariant: levels_sum == levels.iter().sum().
+    let mut levels_sum = 0usize;
+    let mut max_depth = 0usize;
+    let mut expect_operand = true;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::LParen => {
+                levels.push(0);
+                expect_operand = true;
+            }
+            Tok::RParen => {
+                if levels.len() > 1 {
+                    levels_sum -= levels.pop().unwrap();
+                }
+                expect_operand = false;
+            }
+            Tok::Plus | Tok::Minus if expect_operand => {
+                bump_last(&mut levels, &mut levels_sum);
+            }
+            Tok::Plus | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent | Tok::Comma => {
+                set_last(&mut levels, &mut levels_sum, 0);
+                expect_operand = true;
+            }
+            Tok::Caret => {
+                bump_last(&mut levels, &mut levels_sum);
+                expect_operand = true;
+            }
+            Tok::Bang => expect_operand = false,
+            Tok::Num(_) => {
+                if !expect_operand {
+                    set_last(&mut levels, &mut levels_sum, 0);
+                }
+                expect_operand = false;
+            }
+            Tok::Ident(name) => {
+                if name == "mod" {
+                    set_last(&mut levels, &mut levels_sum, 0);
+                    expect_operand = true;
+                } else if matches!(
+                    name.as_str(),
+                    "pi" | "e" | "tau" | "phi" | "egamma" | "catalan" | "apery" | "x"
+                ) {
+                    if !expect_operand {
+                        set_last(&mut levels, &mut levels_sum, 0);
+                    }
+                    expect_operand = false;
+                } else if matches!(toks.get(i + 1), Some(Tok::LParen)) {
+                    if !expect_operand {
+                        set_last(&mut levels, &mut levels_sum, 0);
+                    }
+                    expect_operand = true;
+                } else if expect_operand {
+                    // Bare function argument recurses with no
+                    // parenthesis: `sqrt sqrt sqrt 16`.
+                    bump_last(&mut levels, &mut levels_sum);
+                    expect_operand = true;
+                } else {
+                    set_last(&mut levels, &mut levels_sum, 1);
+                    expect_operand = true;
+                }
+            }
+        }
+        let depth = (levels.len() - 1) + levels_sum;
+        if depth > MAX_EXPRESSION_DEPTH {
+            return depth;
+        }
+        max_depth = max_depth.max(depth);
+    }
+    max_depth
+}
+
 fn evaluate_inner(input: &str, mode: AngleMode, var_x: Option<f64>) -> Result<f64, CalcError> {
     let toks = tokenize(input, var_x.is_some())?;
     if toks.is_empty() {
         return Err(CalcError::Empty);
+    }
+    if token_recursion_depth(&toks) > MAX_EXPRESSION_DEPTH {
+        return Err(CalcError::Domain("expression is too deeply nested".into()));
     }
     let mut parser = Parser {
         toks,
@@ -2008,6 +2467,13 @@ fn group_integer(digits: &str) -> String {
 /// Plain (ungrouped, re-parseable) form used when chaining results
 /// back into the expression line.
 pub fn plain_number(v: f64) -> String {
+    if !v.is_finite() {
+        // "inf"/"NaN" are not re-parseable expressions (they
+        // lex as unknown names); say so plainly, matching
+        // format_number, instead of chaining a dead string
+        // back into the expression line.
+        return "Error".into();
+    }
     if v == 0.0 {
         return "0".into();
     }
@@ -2032,8 +2498,13 @@ pub fn prettify(expr: &str) -> String {
             '*' => out.push_str(" × "),
             '/' => out.push_str(" ÷ "),
             '+' => {
-                // Exponent sign hugs (1e+16 is one number).
-                if i > 0 && matches!(chars[i - 1], 'e' | 'E') {
+                // Exponent sign hugs (1e+16 is one number), but
+                // only after a digit: `e+5` is the constant e
+                // plus 5, not scientific notation.
+                if i > 1
+                    && matches!(chars[i - 1], 'e' | 'E')
+                    && (chars[i - 2].is_ascii_digit() || chars[i - 2] == '.')
+                {
                     out.push('+');
                 } else {
                     out.push_str(" + ");
@@ -2041,11 +2512,18 @@ pub fn prettify(expr: &str) -> String {
             }
             '-' => {
                 // Unary minus (start, after '(' / ',' / operator,
-                // or exponent sign) hugs.
+                // or exponent sign) hugs. The exponent case
+                // needs a digit before the `e`: `e-5` displays
+                // as `e - 5`, not as a scientific-notation
+                // lookalike.
                 let prev = chars[..i].iter().rev().find(|p| **p != ' ');
+                let exponent_sign = i > 1
+                    && matches!(chars[i - 1], 'e' | 'E')
+                    && (chars[i - 2].is_ascii_digit() || chars[i - 2] == '.');
                 match prev {
+                    _ if exponent_sign => out.push('-'),
                     None | Some('(') | Some(',') | Some('+') | Some('-') | Some('*')
-                    | Some('/') | Some('^') | Some('e') | Some('E') => out.push('-'),
+                    | Some('/') | Some('^') => out.push('-'),
                     _ => out.push_str(" - "),
                 }
             }
@@ -2695,5 +3173,556 @@ mod tests {
         }
         assert!(is_function("airyai") && is_multi_arg_function("legendrep"));
         assert!(is_multi_arg_function("bvncdf") && is_function("kepler"));
+    }
+    // ---- Proof/depth round: seeded hostile corpus over the
+    // expression engine. Deterministic LCG so failures
+    // reproduce exactly; oracles are exact integer arithmetic,
+    // known values, or invariants, never the code under test
+    // re-run through itself.
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() % (1u64 << 53)) as f64 / (1u64 << 53) as f64
+        }
+        /// Finite value with a hostile exponent: mantissa in
+        /// [1, 2), exponent anywhere in [-300, 300] (as a
+        /// power-of-two exponent), random sign.
+        fn wild(&mut self) -> f64 {
+            let mantissa = 1.0 + self.unit();
+            let exp = self.below(601) as i32 - 300;
+            let sign = if self.below(2) == 0 { 1.0 } else { -1.0 };
+            sign * scalbn(mantissa, exp)
+        }
+    }
+
+    fn rel_close(got: f64, want: f64, tol: f64) {
+        assert!(
+            got.is_finite() && (got - want).abs() <= tol * want.abs().max(1e-300),
+            "{got} != {want} (rel tol {tol})"
+        );
+    }
+
+    #[test]
+    fn proof_exact_sum_oracle_and_cancellation() {
+        let mut rng = Lcg(0xC0FFEE);
+        // Exact integer oracle in i128.
+        for _ in 0..200 {
+            let n = 1 + rng.below(20) as usize;
+            let mut values = Vec::new();
+            let mut oracle: i128 = 0;
+            for _ in 0..n {
+                let v = rng.below(2_000_000_000_000_000) as i128 - 1_000_000_000_000_000;
+                oracle += v;
+                values.push(v as f64);
+            }
+            assert_eq!(exact_sum(&values), oracle as f64);
+        }
+        // Order invariance is exact, not approximate, even with
+        // wild exponents (a compensated sum drifts by order).
+        for _ in 0..100 {
+            let values: Vec<f64> = (0..16).map(|_| rng.wild()).collect();
+            let forward = exact_sum(&values);
+            let mut reversed = values.clone();
+            reversed.reverse();
+            assert_eq!(forward, exact_sum(&reversed));
+            let mut rotated = values.clone();
+            rotated.rotate_left(5);
+            assert_eq!(forward, exact_sum(&rotated));
+        }
+        // Cancellation and subnormal survival.
+        assert_eq!(exact_sum(&[1e308, -1e308, 1.0]), 1.0);
+        assert_eq!(exact_sum(&[f64::MAX, f64::MAX, -f64::MAX]), f64::MAX);
+        assert_eq!(exact_sum(&[f64::MAX, f64::MAX]), f64::INFINITY);
+        let min_sub = f64::from_bits(1);
+        assert_eq!(exact_sum(&[min_sub, min_sub]), f64::from_bits(2));
+        assert_eq!(exact_sum(&[min_sub, -min_sub]), 0.0);
+        assert!(exact_sum(&[-0.0, -0.0]).is_sign_negative());
+        // The halving-loss regression through the public engine.
+        assert_eq!(ev("sum(1.7e308,5e-324,1.7e308,-1.7e308,-1.7e308)"), min_sub);
+        assert_eq!(ev("sum(1e308,-1e308,1)"), 1.0);
+    }
+
+    #[test]
+    fn proof_aggregate_extremes() {
+        let min_sub = f64::from_bits(1);
+        // Product: exact where the log/exp route was not.
+        assert_eq!(ev("product(2,3)"), 6.0);
+        assert_eq!(
+            ev("product(123456789,987654321)"),
+            121_932_631_112_635_269i128 as f64
+        );
+        rel_close(ev("product(1e308,10,1e-308)"), 10.0, 1e-12);
+        assert_eq!(ev("product(5e-324,2)"), f64::from_bits(2));
+        assert!(ev("product(-0,5)") == 0.0 && ev("product(-0,5)").is_sign_negative());
+        assert!(evaluate("product(1e308,1e308)", AngleMode::Deg).is_err());
+        assert_eq!(ev("product(1e-308,1e-308)"), 0.0);
+        // Subnormal aggregates survive.
+        assert_eq!(ev("mean(5e-324,5e-324)"), min_sub);
+        assert_eq!(ev("median(5e-324,5e-324)"), min_sub);
+        assert_eq!(ev("harmmean(5e-324,5e-324)"), min_sub);
+        assert_eq!(ev("geomean(5e-324,5e-324)"), min_sub);
+        assert_eq!(ev("mean(1e308,1e308)"), 1e308);
+        rel_close(ev("mean(1.7e308,1.7e308,-1.7e308)"), 1.7e308 / 3.0, 1e-12);
+        assert_eq!(ev("median(1e308,1e308)"), 1e308);
+        assert_eq!(ev("geomean(2,8)"), 4.0);
+        rel_close(ev("geomean(1e308,1e308)"), 1e308, 1e-12);
+        rel_close(ev("harmmean(1e308,1e308)"), 1e308, 1e-12);
+        // Three huge values: stdev finite, variance overflow.
+        rel_close(
+            ev("stdev(1.7e308,-1.7e308,1.7e308)"),
+            1.7e308 * (8.0f64).sqrt() / 3.0,
+            1e-12,
+        );
+        assert_eq!(
+            evaluate("variance(1.7e308,-1.7e308,1.7e308)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        rel_close(ev("variance(1e154,-1e154)"), 1e308, 1e-12);
+        assert_eq!(ev("variance(1e308,1e308)"), 0.0);
+        assert_eq!(ev("stdev(5e-324,5e-324)"), 0.0);
+        // Seeded invariants over wild magnitudes.
+        let mut rng = Lcg(0xBADC0DE);
+        for _ in 0..60 {
+            let values: Vec<f64> = (0..5).map(|_| rng.wild()).collect();
+            let list = values
+                .iter()
+                .map(|v| format!("{v:e}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mean = ev(&format!("mean({list})"));
+            let slack = hi.abs().max(lo.abs()) * 1e-12 + 1e-290;
+            assert!(
+                lo - slack <= mean && mean <= hi + slack,
+                "mean {mean} outside [{lo}, {hi}]"
+            );
+            let median = ev(&format!("median({list})"));
+            assert!(lo <= median && median <= hi);
+            let sd = ev(&format!("stdev({list})"));
+            assert!(sd >= 0.0 && sd.is_finite());
+            let rms = ev(&format!("rms({list})"));
+            assert!(rms >= 0.0 && rms.is_finite());
+            if values.iter().all(|v| *v > 0.0) {
+                let geo = ev(&format!("geomean({list})"));
+                assert!(lo * (1.0 - 1e-12) <= geo && geo <= hi * (1.0 + 1e-12));
+            }
+        }
+    }
+
+    #[test]
+    fn proof_tokenizer_grouping_hex_and_depth() {
+        assert_eq!(ev("1,234+1"), 1235.0);
+        assert_eq!(ev("12,345,678"), 12345678.0);
+        rel_close(ev("sqrt(1,234)"), 1234.0f64.sqrt(), 1e-12);
+        assert_eq!(ev("min(1,234)"), 1.0);
+        // Short-final-group thousands grouping is documented
+        // pre-existing behaviour (see comma_separator test).
+        assert_eq!(ev("2,3"), 23.0);
+        for bad in ["0x10", "0Xff", "1.2.3", "1..2", "2 3"] {
+            assert!(evaluate(bad, AngleMode::Deg).is_err(), "{bad}");
+        }
+        // Unicode spellings the engine advertises.
+        rel_close(ev("1e−3"), 0.001, 1e-12);
+        assert_eq!(ev("2×3"), 6.0);
+        assert_eq!(ev("6÷2"), 3.0);
+        assert_eq!(ev("√16"), 4.0);
+        assert_eq!(ev("−5"), -5.0);
+        // Recursion depth is capped in the engine itself, for
+        // every recursive shape, not just parentheses.
+        for deep in [
+            "(".repeat(200) + "1" + &")".repeat(200),
+            "-".repeat(200) + "1",
+            "−".repeat(200) + "1",
+            "2^".repeat(200) + "2",
+            "sqrt ".repeat(200) + "16",
+            "√".repeat(200) + "16",
+            "min(".repeat(200) + "1" + &")".repeat(200),
+        ] {
+            assert!(
+                evaluate(&deep, AngleMode::Deg).is_err(),
+                "deep: {:.20}",
+                deep
+            );
+        }
+        // Long flat expressions stay legal.
+        assert_eq!(ev(&("1+".repeat(2000) + "1")), 2001.0);
+        assert_eq!(ev(&("sqrt(4)+".repeat(500) + "0")), 1000.0);
+        assert_eq!(ev(&("(".repeat(100) + "1" + &")".repeat(100))), 1.0);
+    }
+
+    #[test]
+    fn proof_depth_guard_rejects_huge_nesting_without_quadratic_scan() {
+        // Regression: token_recursion_depth used to re-sum all
+        // nesting levels per token and only check the cap after
+        // a full scan, so the anti-stack-overflow guard itself
+        // hung (~5e11 additions) on a million open parens. It
+        // must now return the depth error promptly; if this
+        // regresses, this test effectively never finishes.
+        for deep in [
+            "(".repeat(1_000_000),
+            "(-".repeat(500_000),
+            "-".repeat(1_000_000) + "1",
+            "sqrt(".repeat(500_000),
+        ] {
+            match evaluate(&deep, AngleMode::Deg) {
+                Err(CalcError::Domain(msg)) => {
+                    assert!(msg.contains("too deeply nested"), "{msg}");
+                }
+                other => panic!("expected depth error, got {other:?}"),
+            }
+        }
+        // Under-cap nesting still evaluates exactly as before.
+        assert_eq!(ev(&("(".repeat(100) + "1" + &")".repeat(100))), 1.0);
+        assert_eq!(ev(&("(-".repeat(40) + "1" + &")".repeat(40))), 1.0);
+    }
+
+    #[test]
+    fn proof_nonfinite_x_never_laundered_or_panics() {
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for expr in [
+                "x",
+                "min(x,5)",
+                "max(x,5)",
+                "median(x,1,2)",
+                "mode(x,1)",
+                "clamp(x,0,1)",
+                "clamp(5,x,x)",
+                "sum(x,1)",
+                "mean(x,1)",
+                "0*x",
+                "x-x",
+                "gcd(x,2)",
+                "sin(x)",
+                "product(x,0)",
+                "stdev(x,1)",
+            ] {
+                assert!(
+                    evaluate_with_x(expr, AngleMode::Rad, x).is_err(),
+                    "{expr} at x={x}"
+                );
+            }
+            // An expression that never touches x is unaffected.
+            assert_eq!(evaluate_with_x("2+3", AngleMode::Rad, x).unwrap(), 5.0);
+        }
+    }
+
+    #[test]
+    fn proof_trig_poles_and_conversions() {
+        for pole in [
+            "tan(90)", "tan(270)", "sec(90)", "csc(0)", "csc(180)", "cot(0)", "cot(180)",
+        ] {
+            assert!(evaluate(pole, AngleMode::Deg).is_err(), "{pole}");
+        }
+        // Near-pole is not pole: finite huge values survive.
+        assert!(ev("tan(89.99999999999999)") > 1e14);
+        assert!(ev("sec(89.99999999999999)") > 1e14);
+        rel_close(
+            evaluate("csc(0.0000000000000001)", AngleMode::Rad).unwrap(),
+            1e16,
+            1e-9,
+        );
+        assert!(ev("cot(90)").abs() < 1e-15);
+        rel_close(ev("csc(90)"), 1.0, 1e-12);
+        // Conversion ratio-first: no intermediate overflow.
+        rel_close(ev("rad(1e308)"), 1.7453292519943295e306, 1e-12);
+        rel_close(ev("deg(1e306)"), 5.729577951308232e307, 1e-12);
+        let s = ev("sin(1e308)");
+        assert!((-1.0..=1.0).contains(&s));
+        rel_close(ev("deg(rad(123))"), 123.0, 1e-12);
+        // sinc at integer/huge arguments.
+        assert_eq!(ev("sinc(1e308)"), 0.0);
+        assert_eq!(ev("sinc(-1e308)"), 0.0);
+        assert_eq!(ev("sinc(9007199254740992)"), 0.0);
+        rel_close(
+            evaluate("sinc(0.5)", AngleMode::Rad).unwrap(),
+            2.0 / std::f64::consts::PI,
+            1e-12,
+        );
+        // erf/erfc ranges and tail accuracy.
+        assert_eq!(evaluate("erf(6)", AngleMode::Rad).unwrap(), 1.0);
+        assert_eq!(evaluate("erf(-6)", AngleMode::Rad).unwrap(), -1.0);
+        assert_eq!(evaluate("erfc(-6)", AngleMode::Rad).unwrap(), 2.0);
+        rel_close(
+            evaluate("erfc(6)", AngleMode::Rad).unwrap(),
+            2.1519736742493393e-17,
+            0.05,
+        );
+        rel_close(
+            evaluate("erfc(3)", AngleMode::Rad).unwrap(),
+            2.209049699858544e-5,
+            0.02,
+        );
+        let mut rng = Lcg(0xFEED);
+        for _ in 0..200 {
+            let x = rng.unit() * 8.0 - 4.0;
+            let e = erf(x);
+            let c = erfc(x);
+            assert!((-1.0..=1.0).contains(&e));
+            assert!((0.0..=2.0).contains(&c));
+            assert!((e + c - 1.0).abs() < 3e-7, "erf+erfc at {x}");
+        }
+    }
+
+    #[test]
+    fn proof_gamma_beta_family_extremes() {
+        let evr = |s: &str| evaluate(s, AngleMode::Rad).unwrap();
+        assert!((evr("lgamma(5e-324)") - 744.4400719213812).abs() < 1e-9);
+        assert!((evr("lgamma(1e-300)") - 690.7755278982137).abs() < 1e-9);
+        assert_eq!(
+            evaluate("gamma(5e-324)", AngleMode::Rad),
+            Err(CalcError::Overflow)
+        );
+        assert!(lgamma(f64::NAN).is_err());
+        assert_eq!(lgamma(f64::INFINITY), Err(CalcError::Overflow));
+        rel_close(evr("gamma(0.5)"), std::f64::consts::PI.sqrt(), 1e-12);
+        // Beta across regimes.
+        rel_close(evr("beta(2,3)"), 1.0 / 12.0, 1e-12);
+        assert_eq!(
+            evaluate("beta(5e-324,1)", AngleMode::Rad),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(
+            evaluate("beta(1,5e-324)", AngleMode::Rad),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(evr("beta(1e308,1e308)"), 0.0);
+        rel_close(evr("beta(0.5,1e308)"), 1.772453850905516e-154, 1e-9);
+        assert!(evaluate("beta(-1,2)", AngleMode::Rad).is_err());
+        // Incomplete gamma/beta at tiny and huge shapes.
+        assert!((evr("gammainc(5e-324,1)") - 1.0).abs() < 1e-12);
+        rel_close(evr("gammainc(1,2)"), 1.0 - (-2.0f64).exp(), 1e-12);
+        assert!((evr("gammainc(1e308,1e308)") - 0.5).abs() < 1e-6);
+        assert!((evr("gammainc(10000000,10000000)") - 0.5).abs() < 1e-4);
+        assert_eq!(evr("gammainc(2,0)"), 0.0);
+        assert!((evr("ibeta(0.5,5e-324,5e-324)") - 0.5).abs() < 1e-12);
+        assert_eq!(evr("ibeta(0.5,1e308,1e308)"), 0.5);
+        assert_eq!(evr("ibeta(0.4,1e308,1e308)"), 0.0);
+        assert_eq!(evr("ibeta(0.6,1e308,1e308)"), 1.0);
+        assert_eq!(evr("ibeta(0,2,3)"), 0.0);
+        assert_eq!(evr("ibeta(1,2,3)"), 1.0);
+        // Seeded symmetry/monotonicity invariants.
+        let mut rng = Lcg(0xABCD);
+        for _ in 0..60 {
+            let a = 0.05 + rng.unit() * 20.0;
+            let b = 0.05 + rng.unit() * 20.0;
+            let x = 0.01 + rng.unit() * 0.98;
+            let lhs = evr(&format!("ibeta({x:e},{a:e},{b:e})"));
+            let rhs = evr(&format!("ibeta({:e},{b:e},{a:e})", 1.0 - x));
+            assert!((lhs + rhs - 1.0).abs() < 1e-9, "ibeta symmetry {a} {b} {x}");
+            let beta_ab = evr(&format!("beta({a:e},{b:e})"));
+            let beta_ba = evr(&format!("beta({b:e},{a:e})"));
+            rel_close(beta_ab, beta_ba, 1e-12);
+            let g1 = evr(&format!("gammainc({a:e},{x:e})"));
+            let g2 = evr(&format!("gammainc({a:e},{:e})", x + 1.0));
+            assert!(g2 >= g1 - 1e-12, "gammainc monotone");
+            assert!((0.0..=1.0).contains(&g1));
+        }
+        // Harmonic: asymptotic route matches direct sum and
+        // the known large value without a 10^7-term loop.
+        let direct: f64 = (1..=1000u64).rev().map(|k| 1.0 / k as f64).sum();
+        rel_close(evr("harmonic(1000)"), direct, 1e-13);
+        assert!((evr("harmonic(10000000)") - 16.69531136585985).abs() < 1e-11);
+        assert_eq!(evr("harmonic(0)"), 0.0);
+    }
+
+    #[test]
+    fn proof_roundto_lerp_clamp_extremes() {
+        assert_eq!(ev("roundto(1e308,15)"), 1e308);
+        assert_eq!(ev("roundto(-1e308,15)"), -1e308);
+        assert_eq!(ev("roundto(3.14159,2)"), 3.14);
+        assert_eq!(ev("roundto(1234.5,-2)"), 1200.0);
+        assert_eq!(ev("roundto(5e-324,15)"), 0.0);
+        assert!(ev("roundto(1.7976931348623157e308,-15)").is_finite());
+        assert_eq!(ev("lerp(5,5,1e308)"), 5.0);
+        assert_eq!(ev("lerp(0,10,0.25)"), 2.5);
+        assert_eq!(ev("lerp(1e308,-1e308,0.5)"), 0.0);
+        assert_eq!(ev("lerp(2,3,0)"), 2.0);
+        assert_eq!(ev("lerp(2,3,1)"), 3.0);
+        assert_eq!(ev("lerp(0,1,1e308)"), 1e308);
+        assert!(evaluate("lerp(0,2,1e308)", AngleMode::Deg).is_err());
+        assert_eq!(ev("clamp(5,0,1)"), 1.0);
+        assert!(evaluate("clamp(5,1,0)", AngleMode::Deg).is_err());
+    }
+
+    #[test]
+    fn proof_factorization_and_number_theory_seeded() {
+        // Reconstruction invariant, including near 2^64 where
+        // the Pollard-rho polynomial addition used to overflow.
+        let cases: Vec<u64> = vec![
+            2,
+            360,
+            999_983 * 999_979,
+            4_294_967_291u64 * 4_294_967_279,
+            u64::MAX,
+            18_446_744_073_709_551_557,
+        ];
+        for n in cases {
+            let factors = prime_factorization(n).expect("factorisation");
+            let mut product: u128 = 1;
+            let mut last = 0u64;
+            for (p, e) in &factors {
+                assert!(*p > last, "factors sorted");
+                last = *p;
+                for _ in 0..*e {
+                    product *= *p as u128;
+                }
+            }
+            assert_eq!(product, n as u128, "reconstruct {n}");
+        }
+        assert_eq!(
+            prime_factorization(u64::MAX),
+            Some(vec![
+                (3, 1),
+                (5, 1),
+                (17, 1),
+                (257, 1),
+                (641, 1),
+                (65537, 1),
+                (6700417, 1)
+            ])
+        );
+        let mut rng = Lcg(0x5EED);
+        for _ in 0..40 {
+            let n = 2 + rng.below(1_000_000_000_000);
+            let factors = prime_factorization(n).expect("factorisation");
+            let product: u128 = factors.iter().map(|(p, e)| (*p as u128).pow(*e)).product();
+            assert_eq!(product, n as u128);
+        }
+        // Brute-force oracles for the arithmetic functions.
+        for n in 1..=120u64 {
+            let totient = (1..=n)
+                .filter(|k| {
+                    let (mut a, mut b) = (*k, n);
+                    while b != 0 {
+                        (a, b) = (b, a % b);
+                    }
+                    a == 1
+                })
+                .count();
+            assert_eq!(ev(&format!("totient({n})")), totient as f64);
+            let divcount = (1..=n).filter(|d| n % d == 0).count();
+            assert_eq!(ev(&format!("divcount({n})")), divcount as f64);
+            let divsum: u64 = (1..=n).filter(|d| n % d == 0).sum();
+            assert_eq!(ev(&format!("divsum({n})")), divsum as f64);
+        }
+        for _ in 0..80 {
+            let a = rng.below(100_000) as i64 - 50_000;
+            let b = rng.below(100_000) as i64 - 50_000;
+            if a == 0 && b == 0 {
+                continue;
+            }
+            let (mut x, mut y) = (a.unsigned_abs(), b.unsigned_abs());
+            while y != 0 {
+                (x, y) = (y, x % y);
+            }
+            assert_eq!(ev(&format!("gcd({a},{b})")), x as f64);
+            if a != 0 && b != 0 {
+                let lcm = a.unsigned_abs() / x * b.unsigned_abs();
+                assert_eq!(ev(&format!("lcm({a},{b})")), lcm as f64);
+            }
+            // powmod / modinv against i128 oracle.
+            let m = 2 + rng.below(10_000) as i128;
+            let base = rng.below(10_000) as i128;
+            let exp = rng.below(50) as u32;
+            let mut oracle: i128 = 1 % m;
+            for _ in 0..exp {
+                oracle = oracle * base % m;
+            }
+            assert_eq!(ev(&format!("powmod({base},{exp},{m})")), oracle as f64);
+            // ncr/npr against exact u128 arithmetic.
+            let n = rng.below(31);
+            let r = rng.below(n + 1);
+            let mut comb: u128 = 1;
+            for i in 1..=r.min(n - r) {
+                comb = comb * (n - r.min(n - r) + i) as u128 / i as u128;
+            }
+            assert_eq!(ev(&format!("ncr({n},{r})")), comb as f64);
+        }
+    }
+
+    #[test]
+    fn proof_format_roundtrip_seeded() {
+        let mut rng = Lcg(0xF00D);
+        for _ in 0..500 {
+            let v = rng.wild();
+            assert_eq!(plain_number(v).parse::<f64>().unwrap(), v);
+            assert!(!format_number(v).is_empty());
+        }
+        assert_eq!(plain_number(f64::INFINITY), "Error");
+        assert_eq!(plain_number(f64::NAN), "Error");
+        assert_eq!(format_number(f64::NAN), "Error");
+        assert_eq!(prettify("e-5"), "e - 5");
+        assert_eq!(prettify("e+5"), "e + 5");
+        assert_eq!(prettify("1e-5"), "1e-5");
+        assert_eq!(prettify("1e+5"), "1e+5");
+        assert_eq!(prettify("2-3"), "2 - 3");
+    }
+
+    #[test]
+    fn proof_seeded_expression_fuzz_never_panics() {
+        // Token soup: any Ok must be finite, any Err typed;
+        // the assertion is that we return at all (no panic,
+        // no stack overflow, no hang) across hostile shapes.
+        const TOKENS: &[&str] = &[
+            "1", "2.5", "1e308", "5e-324", "pi", "e", "x", "+", "-", "*", "/", "^", "!", "%", "(",
+            ")", ",", "sin", "sqrt", "min", "max", "median", "gamma", "mod", "−", "√", "×", "÷",
+            "π", "0", "999", "ln", "clamp", "product", "sum", " ", "1,234", "0x", "..", "e5", "_",
+            "inf", "NaN",
+        ];
+        let mut rng = Lcg(0xDEADBEEF);
+        for case in 0..3000 {
+            let len = 1 + rng.below(24) as usize;
+            let mut expr = String::new();
+            for _ in 0..len {
+                expr.push_str(TOKENS[rng.below(TOKENS.len() as u64) as usize]);
+            }
+            for mode in [AngleMode::Deg, AngleMode::Rad] {
+                if let Ok(v) = evaluate(&expr, mode) {
+                    assert!(v.is_finite(), "case {case}: {expr} -> {v}");
+                }
+                let x = [f64::NAN, f64::INFINITY, 0.0, -1.5, 1e308][case % 5];
+                if let Ok(v) = evaluate_with_x(&expr, mode, x) {
+                    assert!(v.is_finite(), "case {case} x={x}: {expr} -> {v}");
+                }
+            }
+        }
+        // Structured hostile function calls at extreme args.
+        for f in [
+            "sin", "cos", "tan", "asin", "ln", "sqrt", "exp", "gamma", "lgamma", "digamma", "zeta",
+            "erf", "erfc", "sinc", "sinh", "coth", "lambertw", "besseli0", "harmonic", "fib",
+            "isprime", "totient", "primepi", "airyai", "ellipk", "eta",
+        ] {
+            for arg in [
+                "0",
+                "-0",
+                "1",
+                "-1",
+                "5e-324",
+                "-5e-324",
+                "1e308",
+                "-1e308",
+                "0.5",
+                "-0.5",
+                "171",
+                "10000000",
+                "9007199254740992",
+            ] {
+                if let Ok(v) = evaluate(&format!("{f}({arg})"), AngleMode::Rad) {
+                    assert!(v.is_finite(), "{f}({arg}) -> {v}");
+                }
+            }
+        }
     }
 }

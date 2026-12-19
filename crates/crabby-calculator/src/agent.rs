@@ -2413,11 +2413,20 @@ impl AgentApi {
             if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
                 return Err("expression too large or too deeply nested".to_string());
             }
+            if !a.is_finite() || !b.is_finite() || a >= b {
+                return Err("interval must be finite with a < b".to_string());
+            }
             let grid = crate::leap18::cheb_lobatto_grid(order)
                 .ok_or_else(|| "invalid Chebyshev order".to_string())?;
             let mut values = Vec::with_capacity(grid.len());
             for t in grid {
-                let x = 0.5 * (a + b) + 0.5 * (b - a) * t;
+                // Convex combination, not midpoint + half-width:
+                // for a = -1e308, b = 1e308 the half-width
+                // (b - a) / 2 is inf and every node was
+                // inf/NaN, which a clamping expression could
+                // launder into a fabricated finite integral.
+                // Weights in [0, 1] keep nodes inside [a, b].
+                let x = 0.5 * (1.0 - t) * a + 0.5 * (1.0 + t) * b;
                 let v = evaluate_with_x_for_agent(expr, x)
                     .ok_or_else(|| "expression is not finite on the grid".to_string())?;
                 values.push(v);
@@ -2428,13 +2437,20 @@ impl AgentApi {
             // Integrating that would return grid noise as fact,
             // so a sample dwarfing the median by 1e9x refuses.
             let mut magnitudes: Vec<f64> = values.iter().map(|v| v.abs()).collect();
-            magnitudes.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            magnitudes.sort_by(|x, y| x.total_cmp(y));
             let median = magnitudes[magnitudes.len() / 2];
             let peak = magnitudes[magnitudes.len() - 1];
             if peak > 1e12 && peak > 1e9 * median.max(1e-300) {
                 return Err("expression appears singular on the interval".to_string());
             }
+            if values.iter().all(|v| *v == 0.0) {
+                // Integral of zero is zero even when the
+                // interval width itself overflows (the library
+                // forms 0.5 * (b - a) * dot = inf * 0 = NaN).
+                return Ok(0.0);
+            }
             crate::leap18::clenshaw_curtis_integrate(&values, a, b)
+                .filter(|v| v.is_finite())
                 .ok_or_else(|| "invalid interval or samples".to_string())
         })();
         self.log(
@@ -2453,6 +2469,7 @@ impl AgentApi {
     pub fn bivariate_normal(&mut self, h: f64, k: f64, rho: f64, now: i64) -> Result<f64, String> {
         self.read_gate("bivariate_normal", now)?;
         let result = crate::leap18::bivariate_normal_cdf(h, k, rho)
+            .filter(|v| v.is_finite())
             .ok_or_else(|| "need finite h, k and |rho| < 1".to_string());
         self.log(
             now,
@@ -2527,7 +2544,9 @@ impl AgentApi {
                 "elliptic_e" => crate::leap19::elliptic_e(x),
                 _ => return Err("unknown special function".to_string()),
             };
-            value.ok_or_else(|| format!("{kind} is undefined there"))
+            value
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("{kind} is undefined there"))
         })();
         self.log(
             now,
@@ -2549,6 +2568,7 @@ impl AgentApi {
             let rows = parse_point_rows(matrix)?;
             let b = parse_f64_list(rhs)?;
             crate::leap19::nnls(&rows, &b)
+                .filter(|(x, residual)| all_finite(x) && residual.is_finite())
                 .ok_or_else(|| "invalid matrix or right-hand side".to_string())
         })();
         self.log(
@@ -2678,6 +2698,7 @@ impl AgentApi {
     ) -> Result<(Vec<f64>, Vec<f64>), String> {
         self.read_gate("gauss_legendre_rule", now)?;
         let result = crate::leap20::gauss_legendre(n)
+            .filter(|(nodes, weights)| all_finite(nodes) && all_finite(weights))
             .ok_or_else(|| "order outside the supported range".to_string());
         self.log(
             now,
@@ -2699,6 +2720,7 @@ impl AgentApi {
     ) -> Result<f64, String> {
         self.read_gate("kepler", now)?;
         let result = crate::leap20::kepler_solve_elliptic(mean_anomaly, eccentricity)
+            .filter(|v| v.is_finite())
             .ok_or_else(|| "need finite mean anomaly and eccentricity in [0, 1)".to_string());
         self.log(
             now,
@@ -2829,6 +2851,7 @@ impl AgentApi {
                     r.reorder_point,
                 )
             })
+            .filter(|t| all_finite(&[t.0, t.1, t.2, t.3, t.4]))
             .ok_or_else(|| "EOQ inputs must be positive and finite".to_string());
         self.log(
             now,
@@ -2864,6 +2887,7 @@ impl AgentApi {
                     r.expected_profit,
                 )
             })
+            .filter(|t| all_finite(&[t.0, t.1, t.2, t.3, t.4, t.5]))
             .ok_or_else(|| "invalid newsvendor inputs".to_string());
         self.log(
             now,
@@ -2887,6 +2911,7 @@ impl AgentApi {
     ) -> Result<f64, String> {
         self.read_gate("sir_final_size", now)?;
         let result = crate::leap22::sir_final_attack_rate(r0, s0, removed0)
+            .filter(|v| v.is_finite())
             .ok_or_else(|| "invalid SIR parameters".to_string());
         self.log(
             now,
@@ -2927,7 +2952,8 @@ impl AgentApi {
                     best = Some((*f, *p));
                 }
             }
-            best.ok_or_else(|| "signal too short for a spectrum".to_string())
+            best.filter(|(f, p)| f.is_finite() && p.is_finite())
+                .ok_or_else(|| "signal too short for a spectrum".to_string())
         })();
         self.log(
             now,
@@ -2962,6 +2988,9 @@ impl AgentApi {
             let slope = curve
                 .derivative(x)
                 .ok_or_else(|| "x outside the node range".to_string())?;
+            if !value.is_finite() || !slope.is_finite() {
+                return Err("interpolated value out of range".to_string());
+            }
             Ok((value, slope))
         })();
         self.log(
@@ -2997,6 +3026,7 @@ impl AgentApi {
                     m.theta_p_rad,
                 )
             })
+            .filter(|t| all_finite(&[t.0, t.1, t.2, t.3, t.4, t.5, t.6]))
             .ok_or_else(|| "stresses must be finite and in range".to_string());
         self.log(
             now,
@@ -3019,6 +3049,7 @@ impl AgentApi {
     ) -> Result<f64, String> {
         self.read_gate("dew_point", now)?;
         let result = crate::leap23::psychro_dew_point_c(temp_c, relative_humidity)
+            .filter(|v| v.is_finite())
             .ok_or_else(|| "need temp in [-60, 80] C and humidity in (0, 1]".to_string());
         self.log(
             now,
@@ -3043,6 +3074,7 @@ impl AgentApi {
     ) -> Result<f64, String> {
         self.read_gate("pipe_friction", now)?;
         let result = crate::leap23::pipe_friction_factor_colebrook(reynolds, roughness, diameter)
+            .filter(|v| v.is_finite())
             .ok_or_else(|| "invalid or transitional-regime flow inputs".to_string());
         self.log(
             now,
@@ -4200,6 +4232,15 @@ impl AgentApi {
 /// would change the problem being solved.
 const MAX_AGENT_LIST_BYTES: usize = 64 * 1024;
 
+/// Finite-result invariant for agent verbs: the library entry
+/// points guard their own outputs, but the facade must never
+/// hand a caller inf/NaN as a successful number even if a
+/// library guard regresses (kmeans' inertia check was the
+/// precedent; this applies it uniformly).
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
 fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {
     if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
         return Err("expected a comma-separated number list".to_string());
@@ -4277,7 +4318,24 @@ fn sanitize(text: &str, max_chars: usize) -> String {
             out.push_str("...");
             break;
         }
-        out.push(if c.is_control() { ' ' } else { c });
+        // Beyond Cc controls: bidi overrides/isolates can
+        // visually reorder a host log line, line/paragraph
+        // separators fake new entries in renderers that honour
+        // them, and zero-width/format characters hide content.
+        // None of them belong in an audit detail.
+        let hostile = c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{feff}'
+            );
+        out.push(if hostile { ' ' } else { c });
     }
     out
 }
@@ -4313,12 +4371,32 @@ fn recursion_depth(expr: &str) -> usize {
                 }
                 expect_operand = false;
             }
-            '+' | '-' if expect_operand => {
+            // Unicode operator spellings the engine accepts
+            // (U+2212 minus, U+00D7/U+00F7) recurse exactly
+            // like their ASCII forms; missing them let a
+            // 200-deep `−−−...1` chain sail under the cap.
+            '+' | '-' | '−' if expect_operand => {
                 *levels.last_mut().unwrap() += 1;
             }
-            '+' | '-' | '*' | '/' | '%' | ',' => {
+            '+' | '-' | '−' | '*' | '×' | '/' | '÷' | '%' | ',' => {
                 *levels.last_mut().unwrap() = 0;
                 expect_operand = true;
+            }
+            '√' => {
+                // Bare sqrt function, same recursion as
+                // `sqrt sqrt ...` with no parenthesis.
+                if expect_operand {
+                    *levels.last_mut().unwrap() += 1;
+                } else {
+                    *levels.last_mut().unwrap() = 1;
+                }
+                expect_operand = true;
+            }
+            'π' => {
+                if !expect_operand {
+                    *levels.last_mut().unwrap() = 0;
+                }
+                expect_operand = false;
             }
             '^' => {
                 *levels.last_mut().unwrap() += 1;
@@ -4376,7 +4454,8 @@ fn recursion_depth(expr: &str) -> usize {
                 }
                 if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
                     i += 1;
-                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-' || chars[i] == '−')
+                    {
                         i += 1;
                     }
                     while i < chars.len() && chars[i].is_ascii_digit() {
@@ -5333,5 +5412,320 @@ mod tests {
         // Every refusal was audited.
         assert_eq!(denied.audit().len(), 8);
         assert!(denied.audit().iter().all(|entry| !entry.ok));
+    }
+    // ---- Proof/depth round: seeded hostile corpus over the
+    // agent facade (single-pass Leap-17..23 verbs included).
+
+    struct AgentLcg(u64);
+    impl AgentLcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            self.0 >> 11
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn proof_unicode_recursion_and_sanitize() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        // Unicode spellings recurse like ASCII: the depth cap
+        // must see them.
+        for deep in [
+            "−".repeat(200) + "1",
+            "√".repeat(200) + "16",
+            "-".repeat(200) + "1",
+            "sqrt ".repeat(200) + "16",
+        ] {
+            let err = api.evaluate(&deep, AngleMode::Deg, 1).unwrap_err();
+            assert!(err.contains("too large or too deeply nested"), "{err}");
+        }
+        // Shallow unicode still evaluates.
+        assert_eq!(api.evaluate("2×3", AngleMode::Deg, 2).unwrap(), 6.0);
+        assert_eq!(api.evaluate("√16", AngleMode::Deg, 3).unwrap(), 4.0);
+        assert_eq!(api.evaluate("−5+3", AngleMode::Deg, 4).unwrap(), -2.0);
+        // Bidi/format/line-separator injection is stripped
+        // from audit details, not just Cc controls.
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        let hostile = "1\u{202e}2\u{2028}3\u{200b}4\u{2066}5\u{feff}6\u{1b}[31m";
+        assert!(denied.evaluate(hostile, AngleMode::Deg, 1).is_err());
+        let detail = &denied.audit()[0].detail;
+        assert!(
+            !detail.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{206f}'
+                            | '\u{feff}'
+                    )
+            }),
+            "audit detail not sanitized: {detail:?}"
+        );
+    }
+
+    #[test]
+    fn proof_clenshaw_interval_extremes() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let v = api.clenshaw_curtis("x", -1.0, 1.0, 16, 1).unwrap();
+        assert!(v.abs() < 1e-12, "{v}");
+        let v = api.clenshaw_curtis("x^2", 0.0, 1.0, 16, 2).unwrap();
+        assert!((v - 1.0 / 3.0).abs() < 1e-10, "{v}");
+        // Huge interval: nodes stay in [a, b] (convex
+        // combination); a clamping expression cannot launder
+        // inf/NaN nodes into a fabricated finite integral —
+        // the true integral overflows and must error.
+        assert!(api
+            .clenshaw_curtis("min(max(x,-5),5)", -1e308, 1e308, 16, 3)
+            .is_err());
+        assert!(api.clenshaw_curtis("1", -1e308, 1e308, 16, 4).is_err());
+        assert_eq!(api.clenshaw_curtis("0", -1e308, 1e308, 16, 5).unwrap(), 0.0);
+        // Non-finite / reversed intervals refuse up front.
+        for (a, b) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+        ] {
+            assert!(api.clenshaw_curtis("x", a, b, 16, 6).is_err(), "[{a}, {b}]");
+        }
+        // Singular expression still refuses.
+        assert!(api.clenshaw_curtis("1/x", -1.0, 1.0, 16, 7).is_err());
+    }
+
+    #[test]
+    fn proof_hostile_verbs_finite_or_error() {
+        // Every Leap-17..23 verb at hostile magnitudes: Ok
+        // implies every returned float is finite; Err is
+        // always acceptable, panic/hang/inf-as-success is not.
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let huge = 1e308;
+        let tiny = 5e-324;
+        if let Ok((_, _, inertia, _)) = api.kmeans("0,0;1e308,1e308;-1e308,-1e308", 2, 42, 1) {
+            assert!(inertia.is_finite());
+        }
+        if let Ok((_, _, h1)) = api.persistence_betti("0,0;1e308,1e308", 1.0, 2) {
+            assert!(h1.is_finite());
+        }
+        if let Ok(v) = api.bivariate_normal(huge, -huge, 0.999999999, 3) {
+            assert!((0.0..=1.0).contains(&v));
+        }
+        assert!(api.bivariate_normal(f64::NAN, 0.0, 0.0, 4).is_err());
+        assert!(api.bivariate_normal(0.0, 0.0, 1.0, 5).is_err());
+        for kind in [
+            "airy_ai",
+            "airy_bi",
+            "fresnel_c",
+            "expint_e1",
+            "sine_integral",
+            "dirichlet_eta",
+            "elliptic_k",
+            "elliptic_e",
+            "dawson",
+        ] {
+            for x in [huge, -huge, tiny, 0.0, 1.0, f64::NAN, f64::INFINITY] {
+                if let Ok(v) = api.special_function(kind, x, 6) {
+                    assert!(v.is_finite(), "{kind}({x}) -> {v}");
+                }
+            }
+        }
+        assert!(api.special_function("nope", 1.0, 7).is_err());
+        assert!(api.special_function(&"x".repeat(10_000), 1.0, 8).is_err());
+        if let Ok((x, residual)) = api.nnls("1e308;1e308", "1e308,1e308", 9) {
+            assert!(x.iter().all(|v| v.is_finite()) && residual.is_finite());
+        }
+        if let Ok((x, residual)) = api.nnls("5e-324", "1", 10) {
+            assert!(x.iter().all(|v| v.is_finite()) && residual.is_finite());
+        }
+        if let Ok(v) = api.kepler(huge, 0.999999, 11) {
+            assert!(v.is_finite());
+        }
+        assert!(api.kepler(f64::NAN, 0.5, 12).is_err());
+        assert!(api.kepler(1.0, 1.0, 13).is_err());
+        if let Ok(t) = api.eoq(huge, huge, tiny, 1.0, 14) {
+            assert!([t.0, t.1, t.2, t.3, t.4].iter().all(|v| v.is_finite()));
+        }
+        if let Ok(t) = api.newsvendor(huge, huge, huge, 1.0, 0.0, 15) {
+            assert!([t.0, t.1, t.2, t.3, t.4, t.5].iter().all(|v| v.is_finite()));
+        }
+        if let Ok(v) = api.sir_final_size(huge, 1.0, 0.0, 16) {
+            assert!((0.0..=1.0).contains(&v));
+        }
+        if let Ok((f, p)) = api.welch_peak("0,1e308,0,-1e308,0,1e308,0,-1e308", 8.0, 8, 17) {
+            assert!(f.is_finite() && p.is_finite());
+        }
+        if let Ok((v, slope)) = api.pchip_eval("0,5e-324,1", "0,1,2", 0.0, 18) {
+            assert!(v.is_finite() && slope.is_finite());
+        }
+        if let Ok((v, slope)) = api.pchip_eval("0,1,2", "0,1e308,1e308", 0.5, 19) {
+            assert!(v.is_finite() && slope.is_finite());
+        }
+        if let Ok(t) = api.mohr_circle(huge, -huge, huge, 20) {
+            assert!([t.0, t.1, t.2, t.3, t.4, t.5, t.6]
+                .iter()
+                .all(|v| v.is_finite()));
+        }
+        if let Ok(v) = api.dew_point(1e308, 0.5, 21) {
+            assert!(v.is_finite());
+        }
+        assert!(api.dew_point(20.0, 0.0, 22).is_err());
+        assert!(api.dew_point(20.0, 1.5, 23).is_err());
+        if let Ok(v) = api.pipe_friction(huge, tiny, huge, 24) {
+            assert!(v.is_finite());
+        }
+        if let Ok((nodes, weights)) = api.gauss_legendre_rule(1000, 25) {
+            assert!(nodes.iter().chain(weights.iter()).all(|v| v.is_finite()));
+        }
+        assert!(api.gauss_legendre_rule(usize::MAX, 26).is_err());
+        assert!(api.apportion("1,1", usize::MAX, "jefferson", 27).is_err());
+        assert!(api.sat_solve("p cnf 1 1\n1 0\n", u64::MAX, 28).is_err());
+        assert!(api.sat_count("p cnf 1 1\n1 0\n", 0, 100, 29).is_err());
+        // Audit grew for every attempt above, bounded.
+        assert!(api.audit().len() <= MAX_AUDIT_ENTRIES);
+    }
+
+    #[test]
+    fn proof_hostile_lists_and_gating() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        // Typed-list parsing: empty entries, trailing
+        // separators and non-finite spellings refuse rather
+        // than silently changing the problem.
+        for bad in [
+            "1,,2", "1,2,", ",1,2", "inf,2", "NaN,2", "1e400,2", "", "  ", "1;2",
+        ] {
+            assert!(
+                api.bin_packing(bad, 10.0, 1).is_err(),
+                "bin_packing {bad:?}"
+            );
+            assert!(
+                api.apportion(bad, 5, "jefferson", 2).is_err(),
+                "apportion {bad:?}"
+            );
+        }
+        assert!(api.bin_packing("6,6,6", 10.0, 3).is_ok());
+        assert!(api.bin_packing("11", 10.0, 4).is_err());
+        assert!(api.bin_packing("1,2", f64::INFINITY, 5).is_err());
+        assert!(api.bin_packing("1,2", f64::NAN, 6).is_err());
+        assert!(api.permutation_info("0,0,1", 7).is_err());
+        assert!(api.permutation_info("0,1,5", 8).is_err());
+        assert!(api.binary_knapsack("1,2", "3", 10, 9).is_err());
+        assert!(api.kmeans("0,0;1", 2, 42, 10).is_err());
+        assert!(api.nnls("1,2;3", "1,2", 11).is_err());
+        assert!(api.pchip_eval("0,0,1", "0,1,2", 0.5, 12).is_err());
+        assert!(api.pchip_eval("0,1", "0,1", 2.0, 13).is_err());
+        assert!(api.regex_match("(", "x", false, 14).is_err());
+        assert!(api.regex_match(&"a".repeat(5000), "x", false, 15).is_err());
+        assert!(api.sat_solve("not dimacs", 100, 16).is_err());
+        assert!(api.sha256_hex(&"x".repeat(1_000_001), 17).is_err());
+        assert!(api.suffix_array(&"x".repeat(100_001), 18).is_err());
+        assert!(api.polygon_triangulate("0,0;1,1;1,0;0,1", 19).is_err());
+        // Oversized typed lists refuse before allocation-heavy
+        // library work.
+        let big_list = "1,".repeat(40_000);
+        assert!(api.bin_packing(&big_list, 10.0, 20).is_err());
+        assert!(api.kmeans(&big_list, 2, 42, 21).is_err());
+        // Read gate covers the new verbs too.
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.sat_solve("p cnf 1 1\n1 0\n", 100, 1).is_err());
+        assert!(denied.kmeans("0,0;1,1", 2, 42, 2).is_err());
+        assert!(denied.clenshaw_curtis("x", -1.0, 1.0, 16, 3).is_err());
+        assert!(denied.special_function("airy_ai", 0.0, 4).is_err());
+        assert!(denied.bin_packing("1,2", 10.0, 5).is_err());
+        assert!(denied.sha256_hex("abc", 6).is_err());
+        assert!(denied.pchip_eval("0,1", "0,1", 0.5, 7).is_err());
+        assert!(denied.mohr_circle(1.0, 2.0, 3.0, 8).is_err());
+        assert_eq!(denied.audit().len(), 8);
+        assert!(denied.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn proof_seeded_agent_invariants() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let mut rng = AgentLcg(0x1234567);
+        // Apportionment always sums to the seat count.
+        for case in 0..40 {
+            let parties = 2 + rng.below(6) as usize;
+            let votes: Vec<String> = (0..parties)
+                .map(|_| (1 + rng.below(10_000)).to_string())
+                .collect();
+            let seats = rng.below(200) as usize;
+            for method in [
+                "jefferson",
+                "webster",
+                "huntington_hill",
+                "adams",
+                "hamilton",
+            ] {
+                let alloc = api
+                    .apportion(&votes.join(","), seats, method, case)
+                    .unwrap();
+                assert_eq!(alloc.iter().sum::<usize>(), seats, "{method}");
+                assert_eq!(alloc.len(), parties);
+            }
+        }
+        // Bin packing places every item exactly once, within
+        // capacity.
+        for case in 0..40 {
+            let n = 1 + rng.below(30) as usize;
+            let sizes: Vec<f64> = (0..n)
+                .map(|_| 0.05 + (rng.below(95) as f64) / 100.0)
+                .collect();
+            let text = sizes
+                .iter()
+                .map(|s| format!("{s}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let (bins, exact) = api.bin_packing(&text, 1.0, case).unwrap();
+            let mut seen: Vec<usize> = bins.iter().flatten().copied().collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>());
+            for bin in &bins {
+                let load: f64 = bin.iter().map(|i| sizes[*i]).sum();
+                assert!(load <= 1.0 + 1e-12, "bin load {load}");
+            }
+            if let Some(opt) = exact {
+                assert!(opt <= bins.len());
+            }
+        }
+        // Permutation sign/order sanity on random shuffles.
+        for case in 0..40 {
+            let n = 2 + rng.below(8) as usize;
+            let mut perm: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let j = rng.below((i + 1) as u64) as usize;
+                perm.swap(i, j);
+            }
+            let text = perm
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let (sign, order) = api.permutation_info(&text, case).unwrap();
+            assert!(sign == 1 || sign == -1);
+            assert!(order >= 1);
+        }
+        // Token-soup evaluate: Ok implies finite, audit stays
+        // bounded no matter how many calls.
+        const TOKENS: &[&str] = &[
+            "1", "pi", "+", "-", "*", "^", "(", ")", "sin", "min", ",", "−", "√", "1e308", " ",
+            "!", "%",
+        ];
+        for case in 0..600 {
+            let len = 1 + rng.below(20) as usize;
+            let mut expr = String::new();
+            for _ in 0..len {
+                expr.push_str(TOKENS[rng.below(TOKENS.len() as u64) as usize]);
+            }
+            if let Ok(v) = api.evaluate(&expr, AngleMode::Deg, case) {
+                assert!(v.is_finite(), "{expr} -> {v}");
+            }
+        }
+        assert!(api.audit().len() <= MAX_AUDIT_ENTRIES);
     }
 }

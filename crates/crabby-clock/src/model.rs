@@ -288,20 +288,35 @@ impl CountdownTimer {
         if self.state != TimerState::Running || self.remaining_ms(now_ms) > 0 {
             return false;
         }
-        let mut end = self.ends_at_ms.unwrap_or(now_ms);
-        loop {
-            self.cycles_done = self.cycles_done.saturating_add(1);
-            if self.cycles_done >= self.cycles_total.max(1) || self.duration_ms <= 0 {
-                self.state = TimerState::Finished;
-                self.ends_at_ms = None;
-                return true;
+        let end = self.ends_at_ms.unwrap_or(now_ms);
+        let total = self.cycles_total.max(1);
+        if self.duration_ms <= 0 || self.cycles_done.saturating_add(1) >= total {
+            self.cycles_done = self
+                .cycles_done
+                .saturating_add(1)
+                .min(total.max(self.cycles_done));
+            if self.cycles_done < total {
+                self.cycles_done = total;
             }
-            end = end.saturating_add(self.duration_ms);
-            if end > now_ms {
-                self.ends_at_ms = Some(end);
-                return true;
-            }
+            self.state = TimerState::Finished;
+            self.ends_at_ms = None;
+            return true;
         }
+        // Whole cycles burned through since `end`, computed
+        // arithmetically: a hand-set cycles_total near
+        // u32::MAX with a saturated end must not iterate.
+        let elapsed = (now_ms as i128 - end as i128) / self.duration_ms as i128 + 1;
+        let done = self.cycles_done as i128 + elapsed;
+        let next_end = end as i128 + elapsed * self.duration_ms as i128;
+        if done >= total as i128 || next_end > i64::MAX as i128 {
+            self.cycles_done = total;
+            self.state = TimerState::Finished;
+            self.ends_at_ms = None;
+            return true;
+        }
+        self.cycles_done = done as u32;
+        self.ends_at_ms = Some(next_end as i64);
+        true
     }
 }
 
@@ -334,6 +349,12 @@ pub struct Alarm {
 }
 
 impl Alarm {
+    /// Fields are public for persistence; a hand-built alarm
+    /// with hour/minute out of range is refused by every
+    /// trigger computation instead of ringing days late.
+    pub fn is_valid_time(&self) -> bool {
+        self.hour <= 23 && self.minute <= 59
+    }
     pub fn new(id: u64, label: impl Into<String>, hour: u32, minute: u32) -> Self {
         Self {
             id,
@@ -373,7 +394,7 @@ impl Alarm {
     /// Next trigger strictly after `now_unix`, at the given
     /// fixed offset. `None` when disabled.
     pub fn next_trigger(&self, now_unix: i64, offset_min: i32) -> Option<i64> {
-        if !self.enabled {
+        if !self.enabled || !self.is_valid_time() {
             return None;
         }
         if let Some(snooze) = self.snooze_until_unix {
@@ -407,7 +428,7 @@ impl Alarm {
     /// fell inside the window. Used by the GUI tick so a ring
     /// is never missed between frames.
     pub fn triggered_between(&self, from_unix: i64, to_unix: i64, offset_min: i32) -> bool {
-        if !self.enabled || to_unix <= from_unix {
+        if !self.enabled || !self.is_valid_time() || to_unix <= from_unix {
             return false;
         }
         if let Some(snooze) = self.snooze_until_unix {
@@ -460,7 +481,11 @@ impl Alarm {
 
     /// `07:30` 24-hour label.
     pub fn time_label(&self) -> String {
-        format!("{:02}:{:02}", self.hour, self.minute)
+        if self.is_valid_time() {
+            format!("{:02}:{:02}", self.hour, self.minute)
+        } else {
+            "--:--".into()
+        }
     }
 }
 
@@ -1281,8 +1306,10 @@ impl Stopwatch {
     /// Projected total for `target_laps` at the current average
     /// pace. None before the first lap.
     pub fn projected_total_ms(&self, target_laps: usize) -> Option<i64> {
-        self.average_lap_ms()
-            .map(|avg| avg.saturating_mul(target_laps as i64))
+        self.average_lap_ms().map(|avg| {
+            avg.max(0)
+                .saturating_mul(i64::try_from(target_laps).unwrap_or(i64::MAX))
+        })
     }
 }
 
@@ -1421,7 +1448,7 @@ impl Alarm {
     /// first valid instant after it; an ambiguous fall-back
     /// time fires at its first occurrence.
     pub fn next_trigger_in_city(&self, now_unix: i64, city: &WorldCity) -> Option<i64> {
-        if !self.enabled {
+        if !self.enabled || !self.is_valid_time() {
             return None;
         }
         if let Some(snooze) = self.snooze_until_unix {
@@ -1440,7 +1467,7 @@ impl Alarm {
             if self.repeats() && !self.days[weekday_from_days(day) as usize] {
                 continue;
             }
-            let c = crate::time::civil_from_unix(day * 86_400, 0);
+            let c = crate::time::civil_from_unix(day.checked_mul(86_400)?, 0);
             let resolved =
                 crate::dst::resolve_local(city, c.year, c.month, c.day, self.hour, self.minute, 0)?;
             let trigger = match resolved {
@@ -1493,6 +1520,9 @@ pub fn fold_search_text(text: &str) -> String {
 /// "uk", "hk") and native spellings. Empty query returns
 /// all, in list order.
 pub fn search_cities(query: &str) -> Vec<&'static WorldCity> {
+    if query.chars().count() > 256 {
+        return Vec::new();
+    }
     let q = fold_search_text(query.trim());
     WORLD_CITIES
         .iter()
@@ -1632,7 +1662,9 @@ impl FocusSession {
             FocusPhase::ShortBreak => self.short_break_minutes,
             FocusPhase::LongBreak => self.long_break_minutes,
         };
-        mins * 60_000
+        // Public fields may be hand-set hostile; clamp like
+        // `configure` does instead of overflowing.
+        mins.clamp(0, 7 * 24 * 60).saturating_mul(60_000)
     }
 
     pub fn remaining_ms(&self, now_ms: i64) -> i64 {
@@ -1724,17 +1756,17 @@ impl FocusSession {
         self.phase = match finished {
             FocusPhase::Focus => {
                 if count_focus {
-                    self.focused_ms_total = self
-                        .focused_ms_total
-                        .saturating_add(self.focus_minutes * 60_000);
-                    self.focused_ms_today = self
-                        .focused_ms_today
-                        .saturating_add(self.focus_minutes * 60_000);
+                    let focus_ms = self
+                        .focus_minutes
+                        .clamp(0, 7 * 24 * 60)
+                        .saturating_mul(60_000);
+                    self.focused_ms_total = self.focused_ms_total.saturating_add(focus_ms);
+                    self.focused_ms_today = self.focused_ms_today.saturating_add(focus_ms);
                     self.completed_today = self.completed_today.saturating_add(1);
                 }
                 self.completed_total = self.completed_total.saturating_add(1);
-                self.completed_in_set += 1;
-                if self.completed_in_set >= self.cycles_before_long {
+                self.completed_in_set = self.completed_in_set.saturating_add(1);
+                if self.completed_in_set >= self.cycles_before_long.max(1) {
                     self.completed_in_set = 0;
                     FocusPhase::LongBreak
                 } else {
@@ -2885,13 +2917,13 @@ impl SnoozePolicy {
     /// Minutes for the next snooze after `snoozes_so_far`, or
     /// `None` when the policy is exhausted.
     pub fn next_minutes(&self, snoozes_so_far: u32) -> Option<i64> {
-        if snoozes_so_far >= self.max_snoozes {
+        if snoozes_so_far >= self.max_snoozes.clamp(1, 20) {
             return None;
         }
         // The first `full_length_snoozes` grants are full
         // length; each grant after that halves once more.
         let shrink_steps = (snoozes_so_far + 1).saturating_sub(self.full_length_snoozes.max(1));
-        let mut minutes = self.base_minutes;
+        let mut minutes = self.base_minutes.clamp(1, 120);
         for _ in 0..shrink_steps.min(30) {
             minutes = (minutes / 2).max(1);
         }
@@ -2899,13 +2931,13 @@ impl SnoozePolicy {
     }
 
     pub fn remaining_snoozes(&self, snoozes_so_far: u32) -> u32 {
-        self.max_snoozes.saturating_sub(snoozes_so_far)
+        self.max_snoozes.clamp(1, 20).saturating_sub(snoozes_so_far)
     }
 
     /// Total minutes of sleep bought by `count` snoozes under
     /// this policy (capped at `max_snoozes`).
     pub fn total_minutes(&self, count: u32) -> i64 {
-        (0..count.min(self.max_snoozes))
+        (0..count.min(self.max_snoozes.clamp(1, 20)))
             .filter_map(|i| self.next_minutes(i))
             .sum()
     }
@@ -2957,6 +2989,7 @@ pub fn alarm_collisions(
     let horizon = now_unix.saturating_add(window);
     let mut occurrences: Vec<(i64, u64)> = alarms
         .iter()
+        .take(512)
         .flat_map(|a| {
             a.upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)
                 .into_iter()
@@ -3195,7 +3228,18 @@ impl FocusSession {
     }
 }
 
+/// Most alarms one calendar export carries, however many a
+/// hostile host hands in (the agent cap is 200; this is the
+/// model-level backstop).
+pub const MAX_ICS_ALARMS: usize = 512;
+/// Label characters kept in one exported SUMMARY.
+const MAX_ICS_LABEL_CHARS: usize = 1024;
+
 fn ics_escape(text: &str) -> String {
+    // A CRLF pair is one newline, not two; a lone CR is also
+    // a newline. Other controls are dropped, so a label can
+    // never inject a raw content line.
+    let text = text.replace("\r\n", "\n");
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -3208,6 +3252,18 @@ fn ics_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// SUMMARY value for an alarm: truncated, escaped, and never
+/// empty (a blank or control-only label reads as "Alarm").
+fn ics_summary(alarm: &Alarm) -> String {
+    let label: String = alarm.label.chars().take(MAX_ICS_LABEL_CHARS).collect();
+    let escaped = ics_escape(&label);
+    if escaped.trim().is_empty() {
+        "Alarm".to_string()
+    } else {
+        escaped
+    }
 }
 
 /// RFC 5545 line folding: no physical line over 75 octets;
@@ -3234,12 +3290,77 @@ fn ics_fold(text: &str) -> String {
     out
 }
 
-fn ics_utc(unix: i64) -> String {
+/// `YYYYMMDDTHHMMSSZ`, or `None` outside the four-digit
+/// year range iCalendar date-times can express.
+fn ics_utc(unix: i64) -> Option<String> {
     let c = civil_from_unix(unix, 0);
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        c.year, c.month, c.day, c.hour, c.minute, c.second
-    )
+    (0..=9999).contains(&c.year).then(|| {
+        format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        )
+    })
+}
+
+fn ics_local(unix: i64, offset_min: i32) -> Option<String> {
+    let c = civil_from_unix(unix, offset_min);
+    (0..=9999).contains(&c.year).then(|| {
+        format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        )
+    })
+}
+
+fn ics_offset(offset_min: i32) -> String {
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let a = offset_min.unsigned_abs();
+    format!("{sign}{:02}{:02}", a / 60, a % 60)
+}
+
+fn ics_byday(alarm: &Alarm) -> String {
+    const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+    BYDAY
+        .iter()
+        .zip(alarm.days.iter())
+        .filter(|(_, on)| **on)
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// UID for the `occurrence`-th alarm sharing an id in one
+/// export: the first keeps the plain form, duplicates get a
+/// suffix so UIDs stay unique within the calendar.
+fn ics_uid(alarm: &Alarm, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("crabby-clock-alarm-{}@crabbyfiles", alarm.id)
+    } else {
+        format!(
+            "crabby-clock-alarm-{}-{}@crabbyfiles",
+            alarm.id,
+            occurrence + 1
+        )
+    }
+}
+
+fn alarm_ics_with_uid(alarm: &Alarm, now_unix: i64, offset_min: i32, uid: &str) -> Option<String> {
+    let trigger = alarm.next_trigger(now_unix, offset_min)?;
+    let snoozed = alarm
+        .snooze_until_unix
+        .map(|s| s > now_unix)
+        .unwrap_or(false);
+    let mut out = String::new();
+    out.push_str("BEGIN:VEVENT\r\n");
+    out.push_str(&format!("UID:{uid}\r\n"));
+    out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)?));
+    out.push_str(&format!("DTSTART:{}\r\n", ics_utc(trigger)?));
+    if alarm.repeats() && !snoozed {
+        out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", ics_byday(alarm)));
+    }
+    out.push_str(&format!("SUMMARY:{}\r\n", ics_summary(alarm)));
+    out.push_str("END:VEVENT\r\n");
+    Some(ics_fold(&out))
 }
 
 /// One alarm as an iCalendar `VEVENT`. `DTSTART` is the next
@@ -3249,83 +3370,54 @@ fn ics_utc(unix: i64) -> String {
 /// an hour off the local wall-clock time — Crabby Clock
 /// itself always rings at the local time. A snoozed alarm
 /// exports as the single snooze occurrence (no rule), and a
-/// disabled alarm exports nothing (`None`).
+/// disabled or invalid alarm exports nothing (`None`), as
+/// does an instant outside the four-digit year range.
 pub fn alarm_ics(alarm: &Alarm, now_unix: i64, offset_min: i32) -> Option<String> {
-    let trigger = alarm.next_trigger(now_unix, offset_min)?;
-    let snoozed = alarm
-        .snooze_until_unix
-        .map(|s| s > now_unix)
-        .unwrap_or(false);
-    let mut out = String::new();
-    out.push_str("BEGIN:VEVENT\r\n");
-    out.push_str(&format!(
-        "UID:crabby-clock-alarm-{}@crabbyfiles\r\n",
-        alarm.id
-    ));
-    out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)));
-    out.push_str(&format!("DTSTART:{}\r\n", ics_utc(trigger)));
-    if alarm.repeats() && !snoozed {
-        const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-        let days: Vec<&str> = BYDAY
-            .iter()
-            .zip(alarm.days.iter())
-            .filter(|(_, on)| **on)
-            .map(|(name, _)| *name)
-            .collect();
-        out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")));
-    }
-    let label = if alarm.label.trim().is_empty() {
-        "Alarm".to_string()
-    } else {
-        alarm.label.clone()
-    };
-    out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&label)));
-    out.push_str("END:VEVENT\r\n");
-    Some(ics_fold(&out))
+    alarm_ics_with_uid(alarm, now_unix, offset_min, &ics_uid(alarm, 0))
 }
 
 /// All enabled alarms as one iCalendar calendar, soonest
-/// trigger first. Empty (but valid) calendar when none are
-/// enabled.
+/// trigger first, at most [`MAX_ICS_ALARMS`] events. Empty
+/// (but valid) calendar when none are enabled or `now_unix`
+/// is outside the expressible year range.
 pub fn alarms_ics(alarms: &[Alarm], now_unix: i64, offset_min: i32) -> String {
-    let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
-    enabled.sort_by_key(|a| a.next_trigger(now_unix, offset_min).unwrap_or(i64::MAX));
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
     );
-    for alarm in enabled {
-        if let Some(event) = alarm_ics(alarm, now_unix, offset_min) {
-            out.push_str(&event);
+    if ics_utc(now_unix).is_some() {
+        let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
+        enabled.sort_by_key(|a| a.next_trigger(now_unix, offset_min).unwrap_or(i64::MAX));
+        let mut seen: std::collections::BTreeMap<u64, usize> = Default::default();
+        for alarm in enabled.into_iter().take(MAX_ICS_ALARMS) {
+            let occurrence = {
+                let entry = seen.entry(alarm.id).or_insert(0);
+                let occurrence = *entry;
+                *entry += 1;
+                occurrence
+            };
+            if let Some(event) =
+                alarm_ics_with_uid(alarm, now_unix, offset_min, &ics_uid(alarm, occurrence))
+            {
+                out.push_str(&event);
+            }
         }
     }
     out.push_str("END:VCALENDAR\r\n");
     ics_fold(&out)
 }
 
-fn ics_local(unix: i64, offset_min: i32) -> String {
-    let c = civil_from_unix(unix, offset_min);
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}",
-        c.year, c.month, c.day, c.hour, c.minute, c.second
-    )
-}
-
-fn ics_offset(offset_min: i32) -> String {
-    let sign = if offset_min < 0 { '-' } else { '+' };
-    let a = offset_min.unsigned_abs();
-    format!("{sign}{:02}{:02}", a / 60, a % 60)
-}
-
 /// `VTIMEZONE` for a world-clock city built from the DST
 /// engine's actual transitions: an initial observance plus
 /// one observance per transition from a year before `now`
-/// to eleven years after (bounded by the transition list
-/// cap). Explicit onsets, not an RRULE guess, so abolished
-/// and permanent-offset regimes (Mexico, Brazil, Paraguay)
-/// export exactly as the engine computes them. Beyond the
-/// last listed onset the final offset holds, which matches
-/// the engine only until the next real transition — the
-/// eleven-year horizon is the honest limit of the export.
+/// (clamped to the modelled era, so a city whose era starts
+/// inside the look-back window still exports its coming
+/// observances) to eleven years after. Explicit onsets, not
+/// an RRULE guess, so abolished and permanent-offset regimes
+/// (Mexico, Brazil, Paraguay) export exactly as the engine
+/// computes them. Beyond the last listed onset the final
+/// offset holds, which matches the engine only until the
+/// next real transition — the eleven-year horizon is the
+/// honest limit of the export.
 fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
     let slug: String = city
         .name
@@ -3333,13 +3425,20 @@ fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let tzid = format!("Crabby-Clock/{slug}");
-    let from = now_unix.saturating_sub(400 * 86_400);
-    let to = now_unix.saturating_add(11 * 366 * 86_400);
+    let coverage = crate::dst::coverage_start_for_city(city);
+    let from = now_unix.saturating_sub(400 * 86_400).max(coverage);
+    let to = from
+        .max(now_unix)
+        .saturating_add(11 * 366 * 86_400)
+        .min(253_402_300_799);
     let transitions = crate::dst::transitions_between(city, from, to);
     let mut out = String::from("BEGIN:VTIMEZONE\r\n");
     out.push_str(&format!("TZID:{tzid}\r\n"));
-    let (mut offset, mut dst) = crate::dst::effective_offset(city, from);
+    let (mut offset, dst) = crate::dst::effective_offset(city, from);
     let observance = |out: &mut String, onset_unix: i64, from_off: i32, to_off: i32, dst: bool| {
+        let Some(onset) = ics_local(onset_unix, from_off) else {
+            return;
+        };
         out.push_str(if dst {
             "BEGIN:DAYLIGHT\r\n"
         } else {
@@ -3347,7 +3446,7 @@ fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
         });
         // DTSTART is the local wall time at onset read with
         // the offset in force before the transition.
-        out.push_str(&format!("DTSTART:{}\r\n", ics_local(onset_unix, from_off)));
+        out.push_str(&format!("DTSTART:{onset}\r\n"));
         out.push_str(&format!("TZOFFSETFROM:{}\r\n", ics_offset(from_off)));
         out.push_str(&format!("TZOFFSETTO:{}\r\n", ics_offset(to_off)));
         out.push_str(&format!("TZNAME:UTC{}\r\n", ics_offset(to_off)));
@@ -3362,11 +3461,66 @@ fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
         let (new_offset, _) = crate::dst::effective_offset(city, instant);
         observance(&mut out, instant, offset, new_offset, dst_after);
         offset = new_offset;
-        dst = dst_after;
     }
-    let _ = dst;
     out.push_str("END:VTIMEZONE\r\n");
     (tzid, out)
+}
+
+/// Next wall-clock occurrence of `alarm` in `city` after
+/// `now_unix`: `(trigger unix, local year, month, day)`. The
+/// date is chosen by resolving each candidate local date
+/// against the DST engine, so the exported DTSTART weekday
+/// always matches the alarm's BYDAY set even across a
+/// transition (a fixed-offset trigger can land on the wrong
+/// local date). Gap times resolve to the transition instant
+/// and fold times to the first occurrence, matching
+/// `next_trigger_in_city`; the DTSTART wall time itself is
+/// the alarm's, which RFC 5545 reads with the pre-transition
+/// offset for gap/fold times.
+fn next_wall_occurrence(
+    alarm: &Alarm,
+    now_unix: i64,
+    city: &WorldCity,
+) -> Option<(i64, i64, u32, u32)> {
+    if !alarm.is_valid_time() {
+        return None;
+    }
+    if let Some(snooze) = alarm.snooze_until_unix {
+        if snooze > now_unix {
+            let (off, _) = crate::dst::effective_offset(city, snooze);
+            let date = civil_from_unix(snooze, off);
+            return Some((snooze, date.year, date.month, date.day));
+        }
+    }
+    let (offset, _) = crate::dst::effective_offset(city, now_unix);
+    let today = now_unix
+        .saturating_add(offset as i64 * 60)
+        .div_euclid(86_400);
+    for ahead in -1..8i64 {
+        let day = today.checked_add(ahead)?;
+        if alarm.repeats() && !alarm.days[weekday_from_days(day) as usize] {
+            continue;
+        }
+        let date = civil_from_unix(day.checked_mul(86_400)?, 0);
+        let resolved = crate::dst::resolve_local(
+            city,
+            date.year,
+            date.month,
+            date.day,
+            alarm.hour,
+            alarm.minute,
+            0,
+        )?;
+        let trigger = match resolved {
+            crate::dst::LocalResolution::Unique(t) => t,
+            crate::dst::LocalResolution::Ambiguous(first, _) => first,
+            crate::dst::LocalResolution::Nonexistent(t) => t,
+        };
+        if trigger > now_unix {
+            return Some((trigger, date.year, date.month, date.day));
+        }
+    }
+    None
 }
 
 /// All enabled alarms as one iCalendar calendar anchored to
@@ -3375,67 +3529,62 @@ fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
 /// rule here keeps ringing at the alarm's wall-clock time
 /// across DST changes in any importer that honours
 /// `VTIMEZONE`. A snoozed alarm exports as its single snooze
-/// occurrence. Sorted soonest trigger first.
+/// occurrence. Sorted soonest trigger first, at most
+/// [`MAX_ICS_ALARMS`] events; an out-of-range `now_unix`
+/// yields an empty calendar rather than a bogus DTSTAMP.
 pub fn alarms_ics_tz(alarms: &[Alarm], now_unix: i64, city: &WorldCity) -> String {
-    let (now_offset, _) = crate::dst::effective_offset(city, now_unix);
-    let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
-    enabled.sort_by_key(|a| a.next_trigger(now_unix, now_offset).unwrap_or(i64::MAX));
-    let (tzid, vtimezone) = ics_vtimezone(city, now_unix);
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
     );
+    if ics_utc(now_unix).is_none() {
+        out.push_str("END:VCALENDAR\r\n");
+        return ics_fold(&out);
+    }
+    let mut enabled: Vec<(&Alarm, (i64, i64, u32, u32))> = alarms
+        .iter()
+        .filter(|a| a.enabled)
+        .filter_map(|a| next_wall_occurrence(a, now_unix, city).map(|occ| (a, occ)))
+        .collect();
+    enabled.sort_by_key(|(_, (trigger, ..))| *trigger);
+    let (tzid, vtimezone) = ics_vtimezone(city, now_unix);
     out.push_str(&vtimezone);
-    for alarm in enabled {
-        let Some(trigger) = alarm.next_trigger(now_unix, now_offset) else {
-            continue;
+    let mut seen: std::collections::BTreeMap<u64, usize> = Default::default();
+    for (alarm, (trigger, year, month, day)) in enabled.into_iter().take(MAX_ICS_ALARMS) {
+        let occurrence = {
+            let entry = seen.entry(alarm.id).or_insert(0);
+            let occurrence = *entry;
+            *entry += 1;
+            occurrence
         };
         let snoozed = alarm
             .snooze_until_unix
             .map(|s| s > now_unix)
             .unwrap_or(false);
         out.push_str("BEGIN:VEVENT\r\n");
+        out.push_str(&format!("UID:{}\r\n", ics_uid(alarm, occurrence)));
         out.push_str(&format!(
-            "UID:crabby-clock-alarm-{}@crabbyfiles\r\n",
-            alarm.id
+            "DTSTAMP:{}\r\n",
+            ics_utc(now_unix).unwrap_or_default()
         ));
-        out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)));
         if snoozed {
             let (off, _) = crate::dst::effective_offset(city, trigger);
-            out.push_str(&format!(
-                "DTSTART;TZID={tzid}:{}\r\n",
-                ics_local(trigger, off)
-            ));
+            let Some(local) = ics_local(trigger, off) else {
+                // Roll back the partial event.
+                let cut = out.rfind("BEGIN:VEVENT\r\n").unwrap_or(out.len());
+                out.truncate(cut);
+                continue;
+            };
+            out.push_str(&format!("DTSTART;TZID={tzid}:{local}\r\n"));
         } else {
-            // Wall-clock date of the next trigger, at the
-            // alarm's own hour/minute: the recurrence then
-            // tracks local time, not the UTC instant.
-            let (off, _) = crate::dst::effective_offset(city, trigger);
-            let date = civil_from_unix(trigger, off);
             out.push_str(&format!(
-                "DTSTART;TZID={tzid}:{:04}{:02}{:02}T{:02}{:02}00\r\n",
-                date.year,
-                date.month,
-                date.day,
-                alarm.hour.min(23),
-                alarm.minute.min(59)
+                "DTSTART;TZID={tzid}:{year:04}{month:02}{day:02}T{:02}{:02}00\r\n",
+                alarm.hour, alarm.minute
             ));
             if alarm.repeats() {
-                const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-                let days: Vec<&str> = BYDAY
-                    .iter()
-                    .zip(alarm.days.iter())
-                    .filter(|(_, on)| **on)
-                    .map(|(name, _)| *name)
-                    .collect();
-                out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")));
+                out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", ics_byday(alarm)));
             }
         }
-        let label = if alarm.label.trim().is_empty() {
-            "Alarm".to_string()
-        } else {
-            alarm.label.clone()
-        };
-        out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&label)));
+        out.push_str(&format!("SUMMARY:{}\r\n", ics_summary(alarm)));
         out.push_str("END:VEVENT\r\n");
     }
     out.push_str("END:VCALENDAR\r\n");
@@ -3666,5 +3815,192 @@ mod leap3_tests {
         assert!(ics.lines().all(|l| l.len() <= 75), "{ics}");
         let unfolded = ics.replace("\r\n ", "");
         assert!(unfolded.contains(&format!("SUMMARY:{}", "réveil ".repeat(30))));
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330; // 2026-12-15 17:05:30 at UTC-5
+
+    fn city(name: &str) -> &'static WorldCity {
+        WORLD_CITIES.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[test]
+    fn proof_hostile_alarm_fields_refused() {
+        for (hour, minute) in [(24, 0), (23, 60), (u32::MAX, u32::MAX), (100, 100)] {
+            let mut alarm = Alarm::new(1, "X", 7, 30);
+            alarm.hour = hour;
+            alarm.minute = minute;
+            alarm.days = [true; 7];
+            assert_eq!(alarm.next_trigger(NOW, -300), None, "{hour}:{minute}");
+            assert!(!alarm.triggered_between(NOW, NOW + 7 * 86_400, -300));
+            assert_eq!(alarm.next_trigger_in_city(NOW, city("Kyiv")), None);
+            assert_eq!(alarm.time_label(), "--:--");
+            assert_eq!(alarm_ics(&alarm, NOW, -300), None);
+            assert!(alarm.upcoming_triggers(NOW, -300, 4).is_empty());
+        }
+        // Extreme instants: no overflow in city resolution.
+        let alarm = Alarm::new(1, "X", 7, 30);
+        assert_eq!(alarm.next_trigger_in_city(i64::MAX, city("Kyiv")), None);
+        assert_eq!(alarm.next_trigger_in_city(i64::MIN, city("Kyiv")), None);
+        assert_eq!(alarm.next_trigger(i64::MAX, i32::MAX), None);
+        assert_eq!(alarm.next_trigger(i64::MIN, i32::MIN), None);
+    }
+
+    #[test]
+    fn proof_timer_poll_huge_cycles_terminates() {
+        // Hand-set hostile cycle count with the end saturated
+        // at i64::MAX: poll must compute, not iterate 4B times.
+        let mut timer = CountdownTimer::new(1, "X", 1);
+        timer.cycles_total = u32::MAX;
+        timer.start(i64::MAX - 10);
+        assert!(timer.poll(i64::MAX));
+        assert_eq!(timer.state, TimerState::Finished);
+        // Ordinary multi-cycle burn-through still exact.
+        let mut timer = CountdownTimer::new(1, "X", 1000);
+        timer.set_cycles_total(5);
+        timer.start(0);
+        assert!(timer.poll(2500));
+        assert_eq!(timer.cycles_done, 2);
+        assert_eq!(timer.remaining_ms(2500), 500);
+        assert!(timer.poll(5000));
+        assert_eq!(timer.state, TimerState::Finished);
+        assert_eq!(timer.cycles_done, 5);
+    }
+
+    #[test]
+    fn proof_focus_snooze_stopwatch_hostile_fields() {
+        let mut focus = FocusSession::default();
+        focus.focus_minutes = i64::MAX;
+        assert!(focus.phase_duration_ms() > 0);
+        assert!(focus.phase_duration_ms() <= 7 * 24 * 3600 * 1000);
+        focus.completed_in_set = u32::MAX;
+        focus.cycles_before_long = u32::MAX;
+        focus.skip(); // must not overflow completed_in_set
+        let policy = SnoozePolicy {
+            base_minutes: i64::MIN,
+            max_snoozes: u32::MAX,
+            full_length_snoozes: u32::MAX,
+        };
+        assert_eq!(policy.next_minutes(0), Some(1));
+        assert!(policy.total_minutes(u32::MAX) <= 20 * 120);
+        assert!(policy.remaining_snoozes(0) <= 20);
+        let mut sw = Stopwatch::new();
+        sw.start(0);
+        sw.lap(10_000);
+        assert_eq!(sw.projected_total_ms(usize::MAX), Some(i64::MAX));
+    }
+
+    #[test]
+    fn proof_ics_injection_bounds_and_duplicate_uids() {
+        // Control-only label still yields a SUMMARY; CRLF in a
+        // label is one escaped newline, never a raw line break
+        // or an injected property.
+        let evil = Alarm::new(1, "\u{0}\u{1}\u{7}", 7, 30);
+        let ics = alarm_ics(&evil, NOW, -300).unwrap();
+        assert!(ics.contains("SUMMARY:Alarm\r\n"), "{ics}");
+        let evil = Alarm::new(2, "Wake\r\nBEGIN:VEVENT\r\nUID:evil", 7, 30);
+        let ics = alarm_ics(&evil, NOW, -300).unwrap();
+        assert_eq!(ics.matches("\r\nBEGIN:VEVENT\r\n").count(), 0, "{ics}");
+        assert!(ics.starts_with("BEGIN:VEVENT\r\n"), "{ics}");
+        assert!(
+            ics.contains("SUMMARY:Wake\\nBEGIN:VEVENT\\nUID:evil"),
+            "{ics}"
+        );
+        assert!(!ics.contains("\r\nUID:evil"));
+        // Overlong labels are truncated, lines still fold.
+        let long = Alarm::new(3, "x".repeat(100_000), 7, 30);
+        let ics = alarm_ics(&long, NOW, -300).unwrap();
+        assert!(ics.len() < 4096, "{}", ics.len());
+        assert!(ics.lines().all(|l| l.len() <= 75));
+        // Duplicate alarm ids get distinct UIDs.
+        let a = Alarm::new(7, "A", 7, 30);
+        let b = Alarm::new(7, "B", 8, 30);
+        let cal = alarms_ics(&[a.clone(), b.clone()], NOW, -300);
+        let uids: Vec<&str> = cal.lines().filter(|l| l.starts_with("UID:")).collect();
+        assert_eq!(uids.len(), 2, "{cal}");
+        assert_ne!(uids[0], uids[1], "{cal}");
+        let cal = alarms_ics_tz(&[a, b], NOW, city("Kyiv"));
+        let uids: Vec<&str> = cal.lines().filter(|l| l.starts_with("UID:")).collect();
+        assert_eq!(uids.len(), 2, "{cal}");
+        assert_ne!(uids[0], uids[1], "{cal}");
+        // Export count is capped however many alarms are handed in.
+        let many: Vec<Alarm> = (0..5000).map(|i| Alarm::new(i, "A", 7, 30)).collect();
+        let cal = alarms_ics(&many, NOW, -300);
+        assert!(cal.matches("BEGIN:VEVENT").count() <= 512);
+        let cal = alarms_ics_tz(&many, NOW, city("Tokyo"));
+        assert!(cal.matches("BEGIN:VEVENT").count() <= 512);
+        // Out-of-range instants never emit a bogus DTSTAMP year.
+        assert_eq!(alarm_ics(&Alarm::new(1, "A", 7, 30), i64::MAX, 0), None);
+        assert_eq!(alarm_ics(&Alarm::new(1, "A", 7, 30), i64::MIN, 0), None);
+        for now in [i64::MIN, i64::MAX] {
+            let cal = alarms_ics(&[Alarm::new(1, "A", 7, 30)], now, 0);
+            assert!(!cal.contains("VEVENT"), "{cal}");
+            let cal = alarms_ics_tz(&[Alarm::new(1, "A", 7, 30)], now, city("Kyiv"));
+            assert!(!cal.contains("VEVENT"), "{cal}");
+            assert!(cal.lines().all(|l| !l.starts_with("DTSTAMP")));
+        }
+    }
+
+    #[test]
+    fn proof_ics_vtimezone_pre_coverage_horizon() {
+        // Nuuk in Jan 2024: the look-back window starts before
+        // the modelled era, but the VTIMEZONE must still carry
+        // the 2024 DST observances.
+        let wake = Alarm::new(7, "Wake", 7, 30);
+        let jan_2024 = 1_705_320_000; // 2024-01-15T12:00Z
+        let ics = alarms_ics_tz(&[wake.clone()], jan_2024, city("Nuuk"));
+        assert!(ics.contains("BEGIN:DAYLIGHT"), "{ics}");
+        assert!(ics.contains("TZOFFSETTO:-0100"), "{ics}");
+        // Asuncion after permanent adoption: no DAYLIGHT
+        // observance is invented for the future.
+        let ics = alarms_ics_tz(&[wake.clone()], NOW, city("Asuncion"));
+        assert!(ics.contains("TZOFFSETTO:-0300"), "{ics}");
+        assert!(!ics.contains("BEGIN:DAYLIGHT"), "{ics}");
+        // Kyiv weekly alarm DTSTART weekday always matches a
+        // BYDAY entry, sampled across both 2026 transitions.
+        for (name, base) in [
+            ("Kyiv", 1_774_000_000i64),
+            ("Nuuk", 1_774_000_000),
+            ("Asuncion", 1_727_000_000),
+        ] {
+            for day_offset in 0..14i64 {
+                for hour in [0u32, 1, 2, 3, 23] {
+                    let mut alarm = Alarm::new(9, "W", hour, 30);
+                    alarm.days = [false, true, false, true, false, true, false];
+                    let now = base + day_offset * 86_400;
+                    let ics = alarms_ics_tz(&[alarm], now, city(name));
+                    let dtstart = ics.lines().find(|l| l.starts_with("DTSTART;TZID")).unwrap();
+                    let date = &dtstart[dtstart.len() - 15..dtstart.len() - 7];
+                    let (y, m, d) = (
+                        date[0..4].parse::<i64>().unwrap(),
+                        date[4..6].parse::<u32>().unwrap(),
+                        date[6..8].parse::<u32>().unwrap(),
+                    );
+                    let wd = weekday_from_days(days_from_civil(y, m, d));
+                    assert!([1, 3, 5].contains(&wd), "{name} {dtstart}");
+                    assert!(ics.contains("BYDAY=MO,WE,FR"), "{ics}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_alarm_collisions_bounded_input() {
+        let many: Vec<Alarm> = (0..600)
+            .map(|i| {
+                let mut a = Alarm::new(i, "A", 7, 30);
+                a.days = [true; 7];
+                a
+            })
+            .collect();
+        let collisions = alarm_collisions(&many, NOW, -300, 86_400, 0);
+        assert!(collisions.len() <= 511, "{}", collisions.len());
+        // Hostile window/within values clamp, never panic.
+        let _ = alarm_collisions(&many, i64::MAX, i32::MAX, i64::MAX, i64::MAX);
+        let _ = alarm_collisions(&many, i64::MIN, i32::MIN, i64::MIN, i64::MIN);
     }
 }

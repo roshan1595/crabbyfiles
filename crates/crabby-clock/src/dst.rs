@@ -144,7 +144,7 @@ fn local_unix(year: i64, month: u32, day: u32, hour: i64, offset_min: i32) -> i6
 /// for years outside the family's modelled era (including
 /// abolished years, where there is genuinely no season).
 fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
-    let dst_min = std_min + 60;
+    let dst_min = std_min.saturating_add(60);
     match rule {
         DstRule::None => None,
         DstRule::Us => {
@@ -359,6 +359,49 @@ fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
     }
 }
 
+/// Cities with no DST rule whose *current* fixed offset was
+/// not in force in 2010 (late abolitions and standard-offset
+/// changes, zdump-verified): the instant from which the
+/// catalogue offset/flag claim holds for that city.
+fn coverage_override(city: &WorldCity) -> Option<i64> {
+    Some(match city.name {
+        "Montevideo" => local_unix(2015, 3, 8, 4, 0),
+        "Suva" => local_unix(2021, 1, 16, 14, 0),
+        "Apia" => local_unix(2021, 4, 3, 14, 0),
+        "Almaty" => local_unix(2024, 2, 29, 18, 0),
+        "Caracas" => local_unix(2016, 5, 1, 7, 0),
+        "Istanbul" => local_unix(2016, 9, 6, 21, 0),
+        "Moscow" => local_unix(2014, 10, 25, 22, 0),
+        "Tehran" => local_unix(2022, 9, 21, 19, 0) + 1800,
+        "Baku" => local_unix(2015, 10, 25, 0, 0),
+        _ => return None,
+    })
+}
+
+/// First instant from which checked answers hold for `city`.
+pub(crate) fn coverage_start_for_city(city: &WorldCity) -> i64 {
+    coverage_override(city).unwrap_or_else(|| coverage_start(rule_for_city(city), city.offset_min))
+}
+
+/// Coverage bound for whole-year/timeline analytics: `Some`
+/// for DST-rule and late-abolition cities (whose pre-era
+/// offsets this engine cannot claim), `None` for fixed-offset
+/// cities whose offset is not era-dependent in the catalogue.
+pub(crate) fn analytics_coverage_start(city: &WorldCity) -> Option<i64> {
+    if rule_for_city(city) != DstRule::None || coverage_override(city).is_some() {
+        Some(coverage_start_for_city(city))
+    } else {
+        None
+    }
+}
+
+/// A real standard offset. Hand-built cities/rules outside
+/// this range are refused by the checked/resolution helpers
+/// instead of overflowing the +60 DST shift.
+pub(crate) fn valid_std_offset(std_min: i32) -> bool {
+    (-720..=840).contains(&std_min)
+}
+
 /// A jurisdiction that adopted its daylight offset as the new
 /// permanent standard offset: `(from_instant, new_std_min)`.
 /// After `from_instant` the offset is `new_std_min` year-round
@@ -367,14 +410,16 @@ fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
 /// forever.
 fn permanent_std_from(rule: DstRule, std_min: i32) -> Option<(i64, i32)> {
     match rule {
-        DstRule::Paraguay => season(rule, std_min, 2024).map(|(start, _)| (start, std_min + 60)),
+        DstRule::Paraguay => {
+            season(rule, std_min, 2024).map(|(start, _)| (start, std_min.saturating_add(60)))
+        }
         _ => None,
     }
 }
 
 /// Whether DST is in force at `unix` under `rule`.
 pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
-    if rule == DstRule::None || !in_range(unix) {
+    if rule == DstRule::None || !in_range(unix) || !valid_std_offset(std_min) {
         return false;
     }
     if let Some((from, _)) = permanent_std_from(rule, std_min) {
@@ -401,7 +446,7 @@ pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
 /// inside coverage (Egypt 2015..=2022, Mexico after 2022,
 /// Brazil after February 2019) answer Some(false).
 pub fn is_dst_checked(rule: DstRule, std_min: i32, unix: i64) -> Option<bool> {
-    if !in_range(unix) || unix < coverage_start(rule, std_min) {
+    if !in_range(unix) || !valid_std_offset(std_min) || unix < coverage_start(rule, std_min) {
         return None;
     }
     Some(is_dst(rule, std_min, unix))
@@ -421,13 +466,19 @@ pub fn effective_offset(city: &WorldCity, unix: i64) -> (i32, bool) {
         }
     }
     let dst = is_dst(rule, city.offset_min, unix);
-    (city.offset_min + if dst { 60 } else { 0 }, dst)
+    (
+        city.offset_min.saturating_add(if dst { 60 } else { 0 }),
+        dst,
+    )
 }
 
 /// [`effective_offset`] with coverage honesty: None before
 /// the city's modelled era or beyond year 9999.
 pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, bool)> {
-    is_dst_checked(rule_for_city(city), city.offset_min, unix)?;
+    if !in_range(unix) || !valid_std_offset(city.offset_min) || unix < coverage_start_for_city(city)
+    {
+        return None;
+    }
     Some(effective_offset(city, unix))
 }
 
@@ -439,7 +490,11 @@ pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, boo
 /// Egypt's 2015..=2022 abolition gap.
 pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
     let rule = rule_for_city(city);
-    if rule == DstRule::None || !in_range(unix) || unix < coverage_start(rule, city.offset_min) {
+    if rule == DstRule::None
+        || !in_range(unix)
+        || !valid_std_offset(city.offset_min)
+        || unix < coverage_start_for_city(city)
+    {
         return None;
     }
     let year = civil_from_unix(unix, 0).year;
@@ -501,7 +556,7 @@ pub fn resolve_local(
     {
         return None;
     }
-    if day < 1 || day > days_in_month(year, month) {
+    if day < 1 || day > days_in_month(year, month) || !valid_std_offset(city.offset_min) {
         return None;
     }
     let wall = days_from_civil(year, month, day) * 86_400
@@ -511,7 +566,7 @@ pub fn resolve_local(
     // Candidate instants under standard and daylight offsets;
     // keep those whose effective offset matches the assumption.
     let mut valid = Vec::new();
-    for offset in [city.offset_min, city.offset_min + 60] {
+    for offset in [city.offset_min, city.offset_min.saturating_add(60)] {
         let instant = wall - offset as i64 * 60;
         if effective_offset(city, instant).0 == offset && !valid.contains(&instant) {
             valid.push(instant);
@@ -522,12 +577,33 @@ pub fn resolve_local(
         1 => Some(LocalResolution::Unique(valid[0])),
         2 => Some(LocalResolution::Ambiguous(valid[0], valid[1])),
         _ => {
-            // In the gap: the next transition is the first
-            // valid instant at/after the requested wall time.
-            let probe = wall - city.offset_min as i64 * 60 - 7200;
-            let transition = next_transition(city, probe)
-                .map(|(t, _)| t)
-                .unwrap_or(wall - city.offset_min as i64 * 60);
+            // In the gap: name the exact transition whose jump
+            // skips this wall time. Searching the seasons
+            // directly (not next_transition) keeps the first
+            // modelled season's gap exact even though the
+            // probe instant is before coverage.
+            let rule = rule_for_city(city);
+            let mut transition = None;
+            for y in year - 1..=year + 1 {
+                if let Some((start, end)) = season(rule, city.offset_min, y) {
+                    for t in [start, end] {
+                        if t == i64::MAX {
+                            continue;
+                        }
+                        let before = effective_offset(city, t - 1).0 as i64;
+                        let after = effective_offset(city, t).0 as i64;
+                        if after > before && wall >= t + before * 60 && wall < t + after * 60 {
+                            transition = Some(t);
+                        }
+                    }
+                }
+            }
+            let transition = transition.unwrap_or_else(|| {
+                let probe = wall - city.offset_min as i64 * 60 - 7200;
+                next_transition(city, probe)
+                    .map(|(t, _)| t)
+                    .unwrap_or(wall - city.offset_min as i64 * 60)
+            });
             Some(LocalResolution::Nonexistent(transition))
         }
     }
@@ -552,7 +628,7 @@ pub fn resolve_local_checked(
         LocalResolution::Ambiguous(a, _) => a,
         LocalResolution::Nonexistent(t) => t,
     };
-    if approx < coverage_start(rule_for_city(city), city.offset_min) {
+    if approx < coverage_start_for_city(city) {
         return None;
     }
     Some(resolved)
@@ -1425,7 +1501,9 @@ pub fn conversion_table(cities: &[&WorldCity], day_unix: i64) -> Vec<ConversionR
 /// (positive: `b` is ahead). DST-aware, so the answer can
 /// change across the year for the same pair.
 pub fn offset_difference_min(a: &WorldCity, b: &WorldCity, unix: i64) -> i32 {
-    effective_offset(b, unix).0 - effective_offset(a, unix).0
+    effective_offset(b, unix)
+        .0
+        .saturating_sub(effective_offset(a, unix).0)
 }
 
 /// `Tokyo is 14h ahead of New York`: the label names `b`
@@ -1541,5 +1619,249 @@ mod leap3_tests {
             offset_difference_label(ny, ny, utc(2026, 1, 15, 12)),
             "New York and New York show the same time"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::model::WORLD_CITIES;
+    use crate::time::{civil_from_unix, Civil};
+
+    fn city(name: &str) -> &'static WorldCity {
+        WORLD_CITIES.iter().find(|c| c.name == name).unwrap()
+    }
+    fn utc(y: i64, m: u32, d: u32, h: u32) -> i64 {
+        crate::time::unix_from_civil(
+            &Civil {
+                year: y,
+                month: m,
+                day: d,
+                hour: h,
+                minute: 0,
+                second: 0,
+                weekday: 0,
+            },
+            0,
+        )
+    }
+    /// Deterministic LCG so the corpus is seeded, not flaky.
+    fn seeded(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn proof_hostile_std_offset_never_overflows() {
+        let t = utc(2026, 7, 15, 12);
+        for std_min in [i32::MIN, i32::MAX, -10_000, 10_000, 841, -721] {
+            assert!(!is_dst(DstRule::Us, std_min, t), "{std_min}");
+            assert_eq!(is_dst_checked(DstRule::Us, std_min, t), None, "{std_min}");
+        }
+        // A hand-built city with a hostile offset: no panic in
+        // any helper, and local resolution refuses it.
+        let hostile = WorldCity {
+            name: "New York",
+            country: "X",
+            offset_min: i32::MAX,
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+            aliases: "",
+        };
+        assert_eq!(effective_offset(&hostile, t), (i32::MAX, false));
+        assert_eq!(resolve_local(&hostile, 2026, 7, 15, 12, 0, 0), None);
+        let hostile2 = WorldCity {
+            offset_min: i32::MIN,
+            ..hostile
+        };
+        let _ = offset_difference_min(&hostile, &hostile2, t);
+        let _ = offset_difference_label(&hostile, &hostile2, t);
+        let _ = business_overlap(&[&hostile], t, 9, 17);
+        let _ = conversion_table(&[&hostile], t);
+        assert_eq!(next_transition(&hostile, t), None);
+    }
+
+    #[test]
+    fn proof_checked_coverage_refuses_late_abolitions() {
+        // Cities whose current fixed offset was NOT in force in
+        // 2010..2024 (late DST abolitions / standard-offset
+        // changes, zdump-verified): checked answers must refuse
+        // the earlier regime instead of claiming standard time.
+        for (name, y, m, d) in [
+            ("Montevideo", 2014, 12, 15), // DST -02 until Mar 2015
+            ("Suva", 2020, 12, 25),       // DST +13 until Jan 2021
+            ("Apia", 2020, 12, 15),       // DST +14 until Apr 2021
+            ("Almaty", 2023, 6, 15),      // +06 until Feb 2024
+            ("Caracas", 2015, 6, 15),     // -04:30 until May 2016
+            ("Istanbul", 2016, 6, 15),    // DST flag until Sep 2016
+            ("Moscow", 2014, 6, 15),      // +04 until Oct 2014
+            ("Tehran", 2022, 6, 15),      // DST +04:30 until Sep 2022
+            ("Baku", 2015, 6, 15),        // DST +05 until Oct 2015
+        ] {
+            assert_eq!(
+                effective_offset_checked(city(name), utc(y, m, d, 12)),
+                None,
+                "{name} {y}-{m}-{d}"
+            );
+            // And the current regime answers.
+            assert!(
+                effective_offset_checked(city(name), utc(2026, 6, 15, 12)).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof_first_season_gap_transition_is_exact() {
+        // Sydney's first modelled season starts 2007-10-28
+        // 02:00 AEST = 2007-10-27T16:00Z; the gap resolution
+        // must name that instant, not wall-minus-offset.
+        match resolve_local(city("Sydney"), 2007, 10, 28, 2, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2007, 10, 27, 16)),
+            other => panic!("{other:?}"),
+        }
+        // Asuncion's first modelled season: 2016-10-02 00:00
+        // -04 = 04:00Z, gap 00:00..01:00 local.
+        match resolve_local(city("Asuncion"), 2016, 10, 2, 0, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2016, 10, 2, 4)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn proof_kyiv_asuncion_nuuk_gap_and_fold() {
+        // Kyiv: gap 03:00..04:00 on 29 Mar 2026, fold
+        // 03:00..04:00 on 25 Oct 2026 (EU instants, +02/+03).
+        match resolve_local(city("Kyiv"), 2026, 3, 29, 3, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 3, 29, 1)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(city("Kyiv"), 2026, 10, 25, 3, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(
+                    (a, b),
+                    (utc(2026, 10, 25, 0) + 1800, utc(2026, 10, 25, 1) + 1800)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Asuncion final fold: 23:30 on 23 Mar 2024 twice;
+        // permanent-offset gap 00:30 on 6 Oct 2024 never.
+        match resolve_local(city("Asuncion"), 2024, 3, 23, 23, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => assert_eq!(b - a, 3600),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            resolve_local(city("Asuncion"), 2024, 10, 6, 0, 30, 0),
+            Some(LocalResolution::Nonexistent(t)) if t == utc(2024, 10, 6, 4)
+        ));
+        // Nuuk: gap is 23:00..24:00 on 28 Mar 2026 (01:00Z
+        // transition at -02), fold 23:00..24:00 on 24 Oct.
+        match resolve_local(city("Nuuk"), 2026, 3, 28, 23, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 3, 29, 1)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(city("Nuuk"), 2026, 10, 24, 23, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(
+                    (a, b),
+                    (utc(2026, 10, 25, 0) + 1800, utc(2026, 10, 25, 1) + 1800)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Checked resolution refuses pre-era wall times for all
+        // three single-pass cities.
+        assert!(resolve_local_checked(city("Kyiv"), 1996, 7, 15, 12, 0, 0).is_none());
+        assert!(resolve_local_checked(city("Asuncion"), 2015, 7, 15, 12, 0, 0).is_none());
+        assert!(resolve_local_checked(city("Nuuk"), 2022, 7, 15, 12, 0, 0).is_none());
+        assert!(resolve_local_checked(city("Nuuk"), 2023, 3, 25, 22, 30, 0).is_none());
+    }
+
+    #[test]
+    fn proof_seeded_invariants_all_cities() {
+        let mut seed = 0xC0FF_EE12_3456_789Au64;
+        for c in WORLD_CITIES {
+            // Sampled instants: offset is std or std+60 (or the
+            // Paraguay permanent -180), flag agrees.
+            for _ in 0..40 {
+                let year = 1997 + (seeded(&mut seed) % 60) as i64;
+                let t = utc(year, 1 + (seeded(&mut seed) % 12) as u32, 15, 12);
+                let (off, dst) = effective_offset(c, t);
+                if c.name == "Asuncion" && t >= utc(2024, 10, 6, 4) {
+                    assert_eq!((off, dst), (-180, false));
+                } else {
+                    assert_eq!(
+                        off,
+                        c.offset_min + if dst { 60 } else { 0 },
+                        "{} {t}",
+                        c.name
+                    );
+                }
+                if let Some((next, after)) = next_transition(c, t) {
+                    assert!(next > t, "{} {t}", c.name);
+                    assert_eq!(effective_offset(c, next).1, after, "{} {next}", c.name);
+                    assert_ne!(effective_offset(c, next - 1).1, after, "{} {next}", c.name);
+                    assert_eq!(next_transition(c, next - 1).map(|(n, _)| n), Some(next));
+                }
+            }
+            // Transitions strictly increase and alternate, with
+            // the single Paraguay permanent-adoption exception.
+            let trans = next_transitions(c, utc(2026, 1, 1, 0), 24);
+            assert!(trans.windows(2).all(|w| w[0].0 < w[1].0), "{}", c.name);
+            if c.name != "Asuncion" {
+                assert!(trans.windows(2).all(|w| w[0].1 != w[1].1), "{}", c.name);
+            }
+            // Sampled wall times resolve consistently: every
+            // returned instant reads back as the requested wall
+            // time (gap instants read as the first valid time).
+            for _ in 0..30 {
+                let year = 2024 + (seeded(&mut seed) % 8) as i64;
+                let month = 1 + (seeded(&mut seed) % 12) as u32;
+                let day = 1 + (seeded(&mut seed) % 28) as u32;
+                let hour = (seeded(&mut seed) % 24) as u32;
+                let minute = (seeded(&mut seed) % 60) as u32;
+                let Some(res) = resolve_local(c, year, month, day, hour, minute, 0) else {
+                    panic!("{} {year}-{month}-{day}", c.name);
+                };
+                let check = |t: i64| {
+                    let (off, _) = effective_offset(c, t);
+                    let local = civil_from_unix(t, off);
+                    (local.year, local.month, local.day, local.hour, local.minute)
+                };
+                match res {
+                    LocalResolution::Unique(t) => {
+                        assert_eq!(check(t), (year, month, day, hour, minute), "{}", c.name)
+                    }
+                    LocalResolution::Ambiguous(a, b) => {
+                        assert_eq!(b - a, 3600, "{}", c.name);
+                        assert_eq!(check(a), (year, month, day, hour, minute), "{}", c.name);
+                        assert_eq!(check(b), (year, month, day, hour, minute), "{}", c.name);
+                    }
+                    LocalResolution::Nonexistent(t) => {
+                        // First valid instant: one second earlier
+                        // is before the requested wall time.
+                        assert!(check(t) > (year, month, day, hour, minute), "{}", c.name);
+                    }
+                }
+            }
+        }
+        // Extremes never panic and refuse honestly.
+        for c in WORLD_CITIES {
+            for t in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+                let _ = effective_offset(c, t);
+                assert_eq!(
+                    effective_offset_checked(c, t).is_some(),
+                    (MIN_UNIX..=MAX_UNIX).contains(&t) && effective_offset_checked(c, t).is_some()
+                );
+                let _ = next_transition(c, t);
+                let _ = minutes_until_transition(c, t);
+                let _ = business_overlap(&[c], t, 9, 17);
+                assert!(transitions_between(c, t, i64::MAX).len() <= 64);
+                assert!(next_transitions(c, t, usize::MAX).len() <= 24);
+            }
+        }
     }
 }

@@ -44,8 +44,15 @@ const MAX_TRACK_MICROS: i64 = 7 * 86_400 * 1_000_000;
 /// module stands alone.)
 pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_space = true;
-    for c in text.chars() {
+    // Bounded scan: a megabyte of spaces/control characters
+    // after the cap is not walked (and the cap check is O(1),
+    // not a recount of the output per character).
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+    {
         let bidi = matches!(
             c,
             '\u{202a}'..='\u{202e}'
@@ -56,16 +63,18 @@ pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
                 | '\u{feff}'
         );
         if c.is_control() || bidi || c.is_whitespace() {
-            if !last_space {
+            if !last_space && out_chars < max_chars {
                 out.push(' ');
+                out_chars += 1;
                 last_space = true;
             }
             continue;
         }
-        if out.chars().count() >= max_chars {
+        if out_chars >= max_chars {
             break;
         }
         out.push(c);
+        out_chars += 1;
         last_space = false;
     }
     out.trim().to_string()
@@ -126,18 +135,57 @@ pub struct MediaSession {
     pub can_go_next: bool,
     pub can_go_previous: bool,
     pub can_seek: bool,
+    /// MPRIS `CanControl`: false means no transport method may
+    /// be sent at all, whatever the individual `Can*` say.
+    pub can_control: bool,
+}
+
+/// Strict MPRIS player bus-name shape (well-known name whose
+/// suffix elements are valid bus-name elements).
+pub fn valid_mpris_bus_name(name: &str) -> bool {
+    name.len() <= 255
+        && name.starts_with(MPRIS_PREFIX)
+        && name.len() > MPRIS_PREFIX.len()
+        && name[MPRIS_PREFIX.len()..].split('.').all(|el| {
+            !el.is_empty()
+                && (el.as_bytes()[0].is_ascii_alphabetic() || el.as_bytes()[0] == b'_')
+                && el
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+}
+
+/// Strict D-Bus object path for `mpris:trackid`.
+pub fn valid_track_id(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= 255
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && path[1..]
+            .split('/')
+            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
 }
 
 impl MediaSession {
     pub fn validate(&self) -> Result<(), String> {
-        if self.title.trim().is_empty() {
-            return Err("media session has no title".into());
+        if self.title.trim().is_empty() || self.title.chars().count() > MAX_TITLE_CHARS {
+            return Err("media session has no (bounded) title".into());
         }
-        if self.source.trim().is_empty() {
+        if self.source.trim().is_empty() || self.source.chars().count() > 128 {
             return Err("media session has no source attribution".into());
         }
-        if !self.bus_name.starts_with(MPRIS_PREFIX) || self.bus_name.len() <= MPRIS_PREFIX.len() {
+        if self.artist.chars().count() > MAX_TITLE_CHARS
+            || self.album.chars().count() > MAX_TITLE_CHARS
+        {
+            return Err("media session artist/album is unbounded".into());
+        }
+        if !valid_mpris_bus_name(&self.bus_name) {
             return Err("media session bus name is not an MPRIS player".into());
+        }
+        if let Some(track) = &self.track_id {
+            if !valid_track_id(track) {
+                return Err("media session track id is not an object path".into());
+            }
         }
         for (name, v) in [
             ("position", self.position_secs),
@@ -182,6 +230,9 @@ impl MediaSession {
     /// PlayPause is live only when the player says the
     /// opposite transition is allowed.
     pub fn can_play_pause(&self) -> bool {
+        if !self.can_control {
+            return false;
+        }
         match self.state {
             PlaybackState::Playing => self.can_pause,
             PlaybackState::Paused | PlaybackState::Stopped => self.can_play,
@@ -189,7 +240,12 @@ impl MediaSession {
     }
 
     pub fn any_control_enabled(&self) -> bool {
-        self.can_play_pause() || self.can_go_next || self.can_go_previous || self.can_seek
+        self.can_control
+            && (self.can_play_pause()
+                || self.can_go_next
+                || self.can_go_previous
+                || self.can_seek
+                || self.state != PlaybackState::Stopped)
     }
 }
 
@@ -230,14 +286,27 @@ impl MediaCommand {
     }
     /// Whether the session advertises this command.
     pub fn allowed_on(self, session: &MediaSession) -> bool {
+        if !session.can_control || !valid_mpris_bus_name(&session.bus_name) {
+            return false;
+        }
         match self {
             MediaCommand::PlayPause => session.can_play_pause(),
             MediaCommand::Next => session.can_go_next,
             MediaCommand::Previous => session.can_go_previous,
             // Stop has no Can* property in MPRIS; it is live
-            // whenever a session exists and is not stopped.
+            // whenever a controllable session is not stopped.
             MediaCommand::Stop => session.state != PlaybackState::Stopped,
-            MediaCommand::SeekBy(_) | MediaCommand::SetPosition(_) => session.can_seek,
+            MediaCommand::SeekBy(secs) => {
+                session.can_seek && secs.is_finite() && secs.abs() <= 3600.0
+            }
+            MediaCommand::SetPosition(secs) => {
+                session.can_seek
+                    && secs.is_finite()
+                    && secs >= 0.0
+                    && secs <= 7.0 * 86_400.0
+                    && session.duration_secs.is_none_or(|dur| secs <= dur + 1.0)
+                    && session.track_id.as_deref().is_some_and(valid_track_id)
+            }
         }
     }
 }
@@ -307,7 +376,7 @@ impl MediaState {
     /// capability.
     pub fn controls_enabled(&self) -> bool {
         self.session()
-            .is_some_and(|s| !s.bus_name.is_empty() && s.any_control_enabled())
+            .is_some_and(|s| s.validate().is_ok() && s.any_control_enabled())
     }
 
     /// Scheduler bookkeeping: a session or a settled
@@ -364,11 +433,15 @@ fn dict_entries<'a>(value: &'a Value, cap: usize) -> Vec<(&'a str, &'a Value)> {
     let Value::Array { items, .. } = unvariant(value) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(&str, &Value)> = Vec::new();
     for item in items.iter().take(cap) {
         if let Value::DictEntry(key, val) = item {
             if let Value::String(k) = &**key {
-                out.push((k.as_str(), unvariant(val)));
+                // First occurrence wins: a duplicate hostile key
+                // cannot flip an already-read property.
+                if k.len() <= 128 && !out.iter().any(|(seen, _)| *seen == k.as_str()) {
+                    out.push((k.as_str(), unvariant(val)));
+                }
             }
         }
     }
@@ -440,7 +513,7 @@ pub fn session_from_properties(
     root_props: Option<&Value>,
     position_override: Option<i64>,
 ) -> Option<MediaSession> {
-    if !bus_name.starts_with(MPRIS_PREFIX) || bus_name.len() <= MPRIS_PREFIX.len() {
+    if !valid_mpris_bus_name(bus_name) {
         return None;
     }
     let props = dict_entries(player_props, MAX_PROPERTIES);
@@ -476,9 +549,9 @@ pub fn session_from_properties(
         (Some(pos), Some(dur)) if pos > dur + 1.0 => None,
         (pos, _) => pos,
     };
-    let track_id = prop_string(&metadata, "mpris:trackid")
-        .map(|t| sanitize_media_text(&t, MAX_TITLE_CHARS))
-        .filter(|t| t.starts_with('/') && !t.contains(' '));
+    // Never sanitise a track id into a different object path:
+    // it is either already a strict object path or absent.
+    let track_id = prop_string(&metadata, "mpris:trackid").filter(|t| valid_track_id(t));
     let identity = root_props
         .map(|r| dict_entries(r, MAX_PROPERTIES))
         .and_then(|root| prop_string(&root, "Identity"))
@@ -489,8 +562,16 @@ pub fn session_from_properties(
             // attribution, just less pretty.
             let suffix = &bus_name[MPRIS_PREFIX.len()..];
             let first = suffix.split('.').next().unwrap_or(suffix);
-            sanitize_media_text(first, MAX_IDENTITY_CHARS)
+            let cleaned = sanitize_media_text(first, MAX_IDENTITY_CHARS);
+            if cleaned.is_empty() {
+                "Unknown player".to_string()
+            } else {
+                cleaned
+            }
         });
+    // CanControl defaults to true in MPRIS when absent; an
+    // explicit false disables every transport capability.
+    let can_control = !matches!(prop(&props, "CanControl"), Some(Value::Bool(false)));
     let session = MediaSession {
         title,
         artist: metadata_artist(&metadata),
@@ -501,11 +582,12 @@ pub fn session_from_properties(
         source: format!("{identity} (MPRIS)"),
         bus_name: bus_name.to_string(),
         track_id,
-        can_play: prop_bool(&props, "CanPlay"),
-        can_pause: prop_bool(&props, "CanPause"),
-        can_go_next: prop_bool(&props, "CanGoNext"),
-        can_go_previous: prop_bool(&props, "CanGoPrevious"),
-        can_seek: prop_bool(&props, "CanSeek"),
+        can_play: can_control && prop_bool(&props, "CanPlay"),
+        can_pause: can_control && prop_bool(&props, "CanPause"),
+        can_go_next: can_control && prop_bool(&props, "CanGoNext"),
+        can_go_previous: can_control && prop_bool(&props, "CanGoPrevious"),
+        can_seek: can_control && prop_bool(&props, "CanSeek"),
+        can_control,
     };
     session.validate().ok()?;
     Some(session)
@@ -514,12 +596,16 @@ pub fn session_from_properties(
 /// Pick the session to show: Playing > Paused > Stopped,
 /// bus name ascending as the deterministic tie-break.
 pub fn select_session(mut sessions: Vec<MediaSession>) -> Option<MediaSession> {
+    // Invalid/forged sessions never win over a real one, and a
+    // duplicated player collapses to its best-ranked entry.
+    sessions.retain(|s| s.validate().is_ok());
     sessions.sort_by(|a, b| {
         a.state
             .rank()
             .cmp(&b.state.rank())
             .then_with(|| a.bus_name.cmp(&b.bus_name))
     });
+    sessions.dedup_by(|a, b| a.bus_name == b.bus_name);
     sessions.into_iter().next()
 }
 
@@ -713,7 +799,7 @@ impl MprisProvider {
             ));
         }
         if platform::dbus::validate_bus_name(&session.bus_name).is_err()
-            || !session.bus_name.starts_with(MPRIS_PREFIX)
+            || !valid_mpris_bus_name(&session.bus_name)
         {
             return Err("refusing to command a non-MPRIS bus name".into());
         }
@@ -825,16 +911,18 @@ const MAX_MEDIA_TEXT: usize = 200;
 
 fn clean_media_text(raw: &str) -> String {
     let mut out = String::new();
-    for c in raw.chars() {
+    let mut out_chars = 0usize;
+    for c in raw.chars().take(MAX_MEDIA_TEXT * 4 + 64) {
         if c.is_control()
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
         {
             continue;
         }
-        if out.chars().count() >= MAX_MEDIA_TEXT {
+        if out_chars >= MAX_MEDIA_TEXT {
             break;
         }
         out.push(c);
+        out_chars += 1;
     }
     out.trim().to_string()
 }
@@ -901,14 +989,22 @@ pub fn session_from_mpris_properties(
         Some(V::Array { items, .. }) => items,
         _ => return None,
     };
+    if !valid_mpris_bus_name(bus_name) {
+        return None;
+    }
     let mut title = String::new();
     let mut artist = String::new();
     let mut album = String::new();
     let mut duration_secs = None;
     let mut track_id = None;
+    let mut seen_keys: Vec<&str> = Vec::new();
     for item in metadata.iter().take(64) {
         let V::DictEntry(k, v) = item else { continue };
         let V::String(key) = k.as_ref() else { continue };
+        if seen_keys.contains(&key.as_str()) {
+            continue;
+        }
+        seen_keys.push(key.as_str());
         let value = match v.as_ref() {
             V::Variant { value, .. } => value.as_ref(),
             other => other,
@@ -932,14 +1028,11 @@ pub fn session_from_mpris_properties(
                 duration_secs = Some(*us as f64 / 1_000_000.0);
             }
             ("mpris:trackid", V::ObjectPath(s)) | ("mpris:trackid", V::String(s)) => {
-                // Needed for SetPosition; only well-formed
-                // object paths survive.
-                let cleaned = clean_media_text(s);
-                if cleaned.starts_with('/')
-                    && cleaned.len() <= 255
-                    && !cleaned.contains(char::is_whitespace)
-                {
-                    track_id = Some(cleaned);
+                // Needed for SetPosition; only already-strict
+                // object paths survive (never a sanitised
+                // mutation of the player's path).
+                if valid_track_id(s) {
+                    track_id = Some(s.clone());
                 }
             }
             _ => {}
@@ -959,7 +1052,8 @@ pub fn session_from_mpris_properties(
         (Some(p), Some(d)) if p > d + 1.0 => None,
         (p, _) => p,
     };
-    let cap = |key: &str| matches!(variant(props, key), Some(V::Bool(true)));
+    let can_control = !matches!(variant(props, "CanControl"), Some(V::Bool(false)));
+    let cap = |key: &str| can_control && matches!(variant(props, key), Some(V::Bool(true)));
     let session = MediaSession {
         title,
         artist,
@@ -975,6 +1069,7 @@ pub fn session_from_mpris_properties(
         can_go_next: cap("CanGoNext"),
         can_go_previous: cap("CanGoPrevious"),
         can_seek: cap("CanSeek"),
+        can_control,
     };
     session.validate().ok().map(|()| session)
 }
@@ -1022,8 +1117,9 @@ fn mpris_current() -> Option<MediaState> {
     let names: Vec<String> = match reply.first() {
         Some(V::Array { items, .. }) => items
             .iter()
+            .take(MAX_NAMES)
             .filter_map(|i| match i {
-                V::String(s) => Some(s.clone()),
+                V::String(s) if s.len() <= 255 => Some(s.clone()),
                 _ => None,
             })
             .collect(),
@@ -1044,9 +1140,10 @@ fn mpris_current() -> Option<MediaState> {
         let props: Vec<(String, V)> = match reply.first() {
             Some(V::Array { items, .. }) => items
                 .iter()
+                .take(MAX_PROPERTIES)
                 .filter_map(|i| match i {
                     V::DictEntry(k, v) => match k.as_ref() {
-                        V::String(key) => Some((key.clone(), (**v).clone())),
+                        V::String(key) if key.len() <= 128 => Some((key.clone(), (**v).clone())),
                         _ => None,
                     },
                     _ => None,
@@ -1205,6 +1302,7 @@ mod tests {
             can_go_next: true,
             can_go_previous: true,
             can_seek: true,
+            can_control: true,
         };
         assert!(s.validate().is_ok());
         assert_eq!(s.progress(), Some(0.5));
@@ -1465,5 +1563,266 @@ mod tests {
             vec!["org.mpris.MediaPlayer2.vlc".to_string()]
         );
         assert!(send_transport("org.freedesktop.DBus", TransportAction::PlayPause).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn props_with(extra: Vec<(&str, Value)>) -> Value {
+        let mut entries = vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+            ("CanGoPrevious", Value::Bool(true)),
+            ("CanSeek", Value::Bool(true)),
+            (
+                "Metadata",
+                dict(vec![
+                    ("xesam:title", Value::String("Song".into())),
+                    ("mpris:length", Value::Int64(186_000_000)),
+                    (
+                        "mpris:trackid",
+                        Value::ObjectPath("/org/mpris/MediaPlayer2/Track/1".into()),
+                    ),
+                ]),
+            ),
+        ];
+        entries.extend(extra);
+        dict(entries)
+    }
+
+    #[test]
+    fn can_control_false_disables_everything() {
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.player",
+            &props_with(vec![("CanControl", Value::Bool(false))]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!s.can_play && !s.can_pause && !s.can_go_next);
+        assert!(!s.can_go_previous && !s.can_seek);
+        assert!(!s.any_control_enabled());
+        for cmd in [
+            MediaCommand::PlayPause,
+            MediaCommand::Next,
+            MediaCommand::Previous,
+            MediaCommand::Stop,
+            MediaCommand::SeekBy(10.0),
+            MediaCommand::SetPosition(10.0),
+        ] {
+            assert!(
+                !cmd.allowed_on(&s),
+                "{cmd:?} allowed despite CanControl=false"
+            );
+        }
+        assert!(!MediaState::Session(s).controls_enabled());
+    }
+
+    #[test]
+    fn validate_rejects_forged_bus_and_track_ids() {
+        let base = session_from_properties(
+            "org.mpris.MediaPlayer2.player",
+            &props_with(vec![]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(base.validate().is_ok());
+        for bus in [
+            "org.mpris.MediaPlayer2.",
+            "org.mpris.MediaPlayer2.evil name",
+            "org.mpris.MediaPlayer2..evil",
+            "org.mpris.MediaPlayer2.evil.",
+            "org.mpris.MediaPlayer2.9evil",
+            "org.mpris.MediaPlayer2.evil\u{202e}",
+        ] {
+            let mut s = base.clone();
+            s.bus_name = bus.into();
+            assert!(s.validate().is_err(), "bus {bus:?}");
+            assert!(
+                !MediaState::Session(s).controls_enabled(),
+                "controls enabled for forged bus {bus:?}"
+            );
+        }
+        for track in [
+            "/org/mpris/MediaPlayer2/Track/1 ",
+            "/org//Track",
+            "/org/Track/../1",
+            "org/Track/1",
+            "/org/Track\u{202e}1",
+            "/",
+        ] {
+            let mut s = base.clone();
+            s.track_id = Some(track.into());
+            assert!(s.validate().is_err(), "track {track:?}");
+        }
+        // Over-long display fields are not a valid session.
+        let mut s = base.clone();
+        s.title = "t".repeat(100_000);
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn seek_commands_validated_against_session() {
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.player",
+            &props_with(vec![]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(MediaCommand::SeekBy(10.0).allowed_on(&s));
+        assert!(!MediaCommand::SeekBy(f64::NAN).allowed_on(&s));
+        assert!(!MediaCommand::SeekBy(f64::INFINITY).allowed_on(&s));
+        assert!(!MediaCommand::SeekBy(1e9).allowed_on(&s));
+        assert!(MediaCommand::SetPosition(10.0).allowed_on(&s));
+        assert!(!MediaCommand::SetPosition(-1.0).allowed_on(&s));
+        assert!(!MediaCommand::SetPosition(f64::NAN).allowed_on(&s));
+        // Past the end of the track is not a real position.
+        assert!(!MediaCommand::SetPosition(10_000.0).allowed_on(&s));
+        let mut no_track = s.clone();
+        no_track.track_id = None;
+        assert!(!MediaCommand::SetPosition(10.0).allowed_on(&no_track));
+    }
+
+    #[test]
+    fn duplicate_keys_first_wins_and_trackid_not_mutated() {
+        // Duplicate PlaybackStatus: first occurrence wins, a
+        // second hostile entry cannot flip the state.
+        let props = Value::dict(
+            "s",
+            "v",
+            vec![
+                (
+                    Value::String("PlaybackStatus".into()),
+                    Value::variant(Value::String("Paused".into())).unwrap(),
+                ),
+                (
+                    Value::String("PlaybackStatus".into()),
+                    Value::variant(Value::String("Playing".into())).unwrap(),
+                ),
+                (
+                    Value::String("Metadata".into()),
+                    Value::variant(dict(vec![
+                        ("xesam:title", Value::String("Song".into())),
+                        ("mpris:trackid", Value::String("/org/Track\u{202e}1".into())),
+                    ]))
+                    .unwrap(),
+                ),
+            ],
+        );
+        let s =
+            session_from_properties("org.mpris.MediaPlayer2.player", &props, None, None).unwrap();
+        assert_eq!(s.state, PlaybackState::Paused);
+        // Bidi-stripping must not invent a different object path.
+        assert_eq!(s.track_id, None);
+    }
+
+    #[test]
+    fn select_session_skips_invalid_and_dedupes() {
+        let good = session_from_properties(
+            "org.mpris.MediaPlayer2.good",
+            &props_with(vec![]),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut forged = good.clone();
+        forged.bus_name = "org.mpris.MediaPlayer2.evil name".into();
+        forged.state = PlaybackState::Playing;
+        let mut paused_good = good.clone();
+        paused_good.state = PlaybackState::Paused;
+        let picked = select_session(vec![forged, paused_good]).unwrap();
+        assert_eq!(picked.bus_name, "org.mpris.MediaPlayer2.good");
+        // Same player twice: one session, best state.
+        let mut dup = good.clone();
+        dup.state = PlaybackState::Stopped;
+        let picked = select_session(vec![dup, good]).unwrap();
+        assert_eq!(picked.state, PlaybackState::Playing);
+        assert!(select_session(vec![]).is_none());
+    }
+
+    #[test]
+    fn sanitize_is_bounded_scan() {
+        // A megabyte of spaces after the cap must not be scanned
+        // char-by-char with an O(n) count each step; result is
+        // still correct and capped.
+        let text = format!("{} {}", "a".repeat(500), " ".repeat(1_000_000));
+        let out = sanitize_media_text(&text, 200);
+        assert_eq!(out.chars().count(), 200);
+        let text = format!("{}hello", " ".repeat(1_000_000));
+        let out = sanitize_media_text(&text, 200);
+        assert!(out.chars().count() <= 200);
+    }
+
+    #[test]
+    fn seeded_metadata_corpus_invariants() {
+        let mut s = 0x5eed_3ed1u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let statuses = ["Playing", "Paused", "Stopped", "Exploding", "", "playing"];
+        for _ in 0..1500 {
+            let r = next();
+            let title = match r % 4 {
+                0 => "Song".to_string(),
+                1 => "x".repeat((r % 5000) as usize),
+                2 => "\u{202e}\u{2066}spoof".to_string(),
+                _ => String::new(),
+            };
+            let props = dict(vec![
+                (
+                    "PlaybackStatus",
+                    Value::String(statuses[(r % 6) as usize].into()),
+                ),
+                ("CanControl", Value::Bool(r % 3 != 0)),
+                ("CanPlay", Value::Bool(r % 2 == 0)),
+                ("CanSeek", Value::Bool(r % 5 == 0)),
+                (
+                    "Position",
+                    Value::Int64((r % 2_000_000_000) as i64 - 500_000_000),
+                ),
+                (
+                    "Metadata",
+                    dict(vec![
+                        ("xesam:title", Value::String(title)),
+                        (
+                            "mpris:length",
+                            Value::Int64((r % 2_000_000_000) as i64 - 100_000_000),
+                        ),
+                    ]),
+                ),
+            ]);
+            if let Some(session) =
+                session_from_properties("org.mpris.MediaPlayer2.player", &props, None, None)
+            {
+                assert!(session.validate().is_ok(), "{session:?}");
+                assert!(session.title.chars().count() <= 200);
+                if let Some(p) = session.progress() {
+                    assert!((0.0..=1.0).contains(&p));
+                }
+                if r % 3 == 0 {
+                    assert!(!session.any_control_enabled());
+                }
+            }
+        }
     }
 }

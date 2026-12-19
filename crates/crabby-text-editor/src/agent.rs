@@ -2027,7 +2027,7 @@ impl AgentApi {
     ) -> Result<usize, String> {
         self.gate("adjust_number", confirmed, now)?;
         self.doc_or_err("adjust_number", tab, now)?;
-        if delta == 0 || delta.abs() > 1000 {
+        if delta == 0 || delta.unsigned_abs() > 1000 {
             self.log(
                 now,
                 "adjust_number",
@@ -4347,6 +4347,10 @@ mod tests {
         assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         assert!(api.adjust_number(0, 0, true, now).is_err());
         assert!(api.adjust_number(0, 100_000, true, now).is_err());
+        // i64::MIN must refuse, not panic/wrap past the bound.
+        assert!(api.adjust_number(0, i64::MIN, true, now).is_err());
+        assert!(api.adjust_number(0, i64::MAX, true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         // Reverse + transpose, each one undo step.
         assert!(api.reverse_lines(0, true, now).unwrap());
         assert_eq!(api.editor.tabs[0].text, "y\n\tx = 42\n");

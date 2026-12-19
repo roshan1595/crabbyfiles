@@ -43,8 +43,10 @@ pub struct ListingHealth {
     pub split: usize,
     /// Names appearing more than once (exact).
     pub duplicate_names: Vec<String>,
-    /// Groups that collide only case-insensitively, e.g.
-    /// `Docs/Readme.txt` vs `docs/README.txt`.
+    /// Groups of distinct spellings that denote one
+    /// destination after normalization and case folding,
+    /// e.g. `Docs/Readme.txt` vs `docs/README.txt`, or
+    /// `./usr/bin/tool` vs `usr/bin/tool`.
     pub case_collisions: Vec<Vec<String>>,
     /// Entries extraction would refuse on name alone.
     pub unsafe_names: Vec<String>,
@@ -138,7 +140,18 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     }
     // NUL/control bytes can truncate or smuggle the name in
     // downstream C/terminal handling; never a real entry name.
-    if n.chars().any(|c| c.is_control()) {
+    // Bidi/zero-width format controls likewise: they make a
+    // name render as a different name (`evil\u{202e}txt.exe`),
+    // which the strict audit already refused while listing
+    // health called it clean.
+    if n.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+                '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}')
+    }) {
         return true;
     }
     if n.starts_with('/') || n.starts_with('\\') {
@@ -156,6 +169,25 @@ pub fn unsafe_entry_name(name: &str) -> bool {
         t == ".."
             || (t.len() > 2 && t.starts_with("..") && t[2..].chars().all(|x| x == '.' || x == ' '))
     })
+}
+
+/// The destination an entry name denotes, with spelling
+/// noise that extraction (and Windows) normalizes away
+/// removed: `./usr/bin` (the normal RPM/DEB payload
+/// spelling), `usr//bin`, `usr/./bin`, and the backslash
+/// spelling `usr\bin` are one destination, and duplicate /
+/// collision / file-is-parent judging must use this key —
+/// raw-string keys let a package carry both spellings past
+/// convert preflight into an archive with two entries for
+/// one destination. Case and trailing dots/spaces are kept:
+/// those are judged separately (case collisions,
+/// Windows-hostile), not silently folded here. The root
+/// spellings (`.`, `./`) key to the empty string.
+pub(crate) fn destination_key(name: &str) -> String {
+    name.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Archive-looking entry name (by extension only; content is
@@ -179,16 +211,26 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     for e in entries {
         let key = e.name.trim_end_matches('/');
         *exact.entry(key).or_default() += 1;
-        // HashSet membership, not a linear scan of the group:
-        // an archive of case-variants of one name (a/A combos)
-        // must not make listing analysis quadratic.
-        let fold = key.to_lowercase();
+        // Collision fold is destination-equivalence + case:
+        // `./a`, `a//b`-style spellings and `A` all denote the
+        // destination `a`/`a/b` (see `destination_key`), so
+        // distinct spellings of one destination land in one
+        // collision group even though they are not exact
+        // duplicates. HashSet membership, not a linear scan
+        // of the group: an archive of case-variants of one
+        // name (a/A combos) must not make analysis quadratic.
+        let canonical = destination_key(&e.name);
+        let fold = canonical.to_lowercase();
         if folded_seen.insert((fold.clone(), key.to_string())) {
             folded.entry(fold).or_default().push(key.to_string());
         }
-        if unsafe_entry_name(&e.name) {
+        // A root directory entry (`./`, the payload root in
+        // real RPM/DEB packages) is benign; a file keying to
+        // the root is not a name at all.
+        let root_dir = e.is_dir && canonical.is_empty();
+        if !root_dir && (canonical.is_empty() || unsafe_entry_name(&e.name)) {
             h.unsafe_names.push(e.name.clone());
-        } else if windows_hostile_name(key) {
+        } else if !root_dir && windows_hostile_name(&canonical) {
             h.windows_hostile.push(e.name.clone());
         }
         if !e.is_dir && looks_like_nested_archive(&e.name) {
@@ -340,19 +382,31 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
     ];
     // Backslash is a separator on Windows, so judge both
     // spellings; a reserved name smuggled as `dir\\CON.txt`
-    // is the same device file there.
-    name.split(['/', '\\']).any(|comp| {
-        let stem = comp.split('.').next().unwrap_or(comp);
-        // Windows also strips trailing dots/spaces before the
-        // reserved-name check ("CON .txt", "CON. ").
-        let stem = stem.trim_end_matches(['.', ' ']);
-        RESERVED.contains(&stem.to_ascii_uppercase().as_str())
-            || comp.ends_with('.')
-            || comp.ends_with(' ')
-            || comp
-                .chars()
-                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
-    })
+    // is the same device file there. Empty and `.`
+    // components are normalization noise (`./usr/bin`, the
+    // normal RPM/DEB payload spelling, `a//b`), not
+    // trailing-dot hostility — judging them made every
+    // package payload Windows-hostile. A name with no real
+    // component at all (`.`, `./`) is hostile here; callers
+    // that know it is a root directory entry exempt it.
+    let mut any_real = false;
+    let hostile = name
+        .split(['/', '\\'])
+        .filter(|comp| !comp.is_empty() && *comp != ".")
+        .any(|comp| {
+            any_real = true;
+            let stem = comp.split('.').next().unwrap_or(comp);
+            // Windows also strips trailing dots/spaces before the
+            // reserved-name check ("CON .txt", "CON. ").
+            let stem = stem.trim_end_matches(['.', ' ']);
+            RESERVED.contains(&stem.to_ascii_uppercase().as_str())
+                || comp.ends_with('.')
+                || comp.ends_with(' ')
+                || comp
+                    .chars()
+                    .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
+        });
+    hostile || !any_real
 }
 
 pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
@@ -365,11 +419,14 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
     for item in items {
-        let key = item.archive_name.trim_end_matches('/').to_string();
-        if unsafe_entry_name(&item.archive_name) {
+        // Destination-equivalence key (see `destination_key`):
+        // `./a.txt` and `a.txt` are one destination.
+        let key = destination_key(&item.archive_name);
+        let root_dir = item.is_dir && key.is_empty();
+        if !root_dir && (key.is_empty() || unsafe_entry_name(&item.archive_name)) {
             pf.problems
                 .push(CreateProblem::UnsafeName(item.archive_name.clone()));
-        } else if windows_hostile_name(&key) {
+        } else if !root_dir && windows_hostile_name(&key) {
             pf.problems
                 .push(CreateProblem::WindowsHostile(item.archive_name.clone()));
         }
@@ -403,12 +460,12 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
     // 100k-item create cap the pairwise scan was ~10^10
     // comparisons on attacker-chosen names.
     let file_set: HashSet<&str> = file_names.iter().map(|f| f.as_str()).collect();
-    let mut reported_parents: HashSet<&str> = HashSet::new();
+    let mut reported_parents: HashSet<String> = HashSet::new();
     for item in items {
-        let key = item.archive_name.trim_end_matches('/');
-        let mut ancestor = key;
+        let key = destination_key(&item.archive_name);
+        let mut ancestor = key.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
-            if file_set.contains(parent) && reported_parents.insert(parent) {
+            if file_set.contains(parent) && reported_parents.insert(parent.to_string()) {
                 pf.problems
                     .push(CreateProblem::FileIsParent(parent.to_string()));
             }

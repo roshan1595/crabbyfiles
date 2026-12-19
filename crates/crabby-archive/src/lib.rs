@@ -126,6 +126,8 @@ pub mod edit;
 mod hostile;
 #[cfg(test)]
 mod password_sweep;
+#[cfg(test)]
+mod proof;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -210,6 +212,257 @@ pub fn ratio_budget_refuses(size: u64, packed_size: Option<u64>) -> bool {
         }
         None => false,
     }
+}
+
+/// Decode cap for a single-file wrapper stream (LZ4, gzip)
+/// whose whole-archive ratio is judged after decoding:
+/// decoding further than this can only produce bytes the
+/// ratio budget then refuses (past the allowance and past
+/// `max_ratio`:1), so cap *during* decode at exactly that
+/// bound instead of allocating up to the 10 GiB total cap
+/// to learn a stream is a bomb. Semantics are unchanged:
+/// every stream that opened before still opens, and every
+/// stream refused by ratio is still refused — earlier, and
+/// with allocation proportional to the input.
+pub(crate) fn wrapper_decode_cap(archive_len: u64) -> u64 {
+    let limits = extraction_limits();
+    limits
+        .ratio_allowance_bytes
+        .max(archive_len.saturating_mul(limits.max_ratio))
+        .min(limits.max_total_bytes)
+}
+
+/// One line of archive-controlled metadata, made safe to
+/// show as one line: control characters (newlines, terminal
+/// escapes) and bidi/zero-width format controls become `?`,
+/// so a hostile package field cannot forge extra
+/// package/probe lines (a fake "Signatures verified" line)
+/// or repaint the terminal, and length is capped so a
+/// 256 KiB control field cannot flood the inspect dialog
+/// or the agent facade. Truncation is marked, never silent.
+pub(crate) fn sanitize_metadata_line(text: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(MAX_CHARS)
+        .collect();
+    if text.chars().count() > MAX_CHARS {
+        out.push_str("...[truncated]");
+    }
+    out
+}
+
+/// Cabinet shape facts the listing alone does not show:
+/// previous/next-cabinet set membership, trailing bytes
+/// past the declared cabinet size (a smuggled second
+/// payload), and folder-stream ranges that overlap (two
+/// entries aliasing the same bytes) or leave unreferenced
+/// gaps (hidden bytes no entry names). Pure header/listing
+/// walk, bounded by the entry cap in core's lister.
+pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if data.len() < 36 || !data.starts_with(b"MSCF") {
+        return warnings;
+    }
+    let declared = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let flags = u16::from_le_bytes(data[30..32].try_into().unwrap());
+    if flags & 0x0001 != 0 {
+        warnings.push(
+            "cabinet set: a previous cabinet exists; this file alone may be incomplete".to_string(),
+        );
+    }
+    if flags & 0x0002 != 0 {
+        warnings.push(
+            "cabinet set: a next cabinet exists; this file alone may be incomplete".to_string(),
+        );
+    }
+    if declared > 0 && declared < data.len() {
+        warnings.push(format!(
+            "{} trailing byte(s) past the declared cabinet size (not part of this cabinet)",
+            data.len() - declared
+        ));
+    }
+    if let Ok(listed) = crabby_core::cab::list_cab(data) {
+        // Per-folder entry ranges, sorted: overlap means two
+        // entries alias the same stream bytes; a gap means
+        // stream bytes no entry references.
+        let mut ranges: Vec<(usize, u64, u64, &str)> = listed
+            .iter()
+            .filter_map(|e| {
+                e.folder.filter(|_| e.size > 0).map(|folder| {
+                    (
+                        folder,
+                        e.folder_offset,
+                        e.folder_offset + e.size,
+                        e.name.as_str(),
+                    )
+                })
+            })
+            .collect();
+        ranges.sort_by_key(|&(folder, start, _, _)| (folder, start));
+        // (folder, furthest end so far, entry that set it)
+        let mut prev: Option<(usize, u64, &str)> = None;
+        for (folder, start, end, name) in ranges {
+            match prev {
+                Some((prev_folder, prev_end, prev_name)) if prev_folder == folder => {
+                    if start < prev_end {
+                        warnings.push(format!(
+                            "cabinet entries {prev_name:?} and {name:?} overlap in their folder stream (aliased bytes)"
+                        ));
+                    } else if start > prev_end {
+                        warnings.push(format!(
+                            "{} unreferenced byte(s) in cabinet folder stream before {name:?} (gap no entry names)",
+                            start - prev_end
+                        ));
+                    }
+                    if end > prev_end {
+                        prev = Some((folder, end, name));
+                    }
+                }
+                _ => {
+                    if start > 0 {
+                        warnings.push(format!(
+                            "{start} unreferenced byte(s) at the start of cabinet folder stream before {name:?} (gap no entry names)"
+                        ));
+                    }
+                    prev = Some((folder, end, name));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+/// LZ4 stream shape facts the decoded listing does not
+/// show: skippable frames (arbitrary hidden bytes a reader
+/// must skip), concatenated frames, and legacy frames.
+/// Bounded frame walk over headers/block sizes only; any
+/// inconsistency stops the walk (the decoder itself will
+/// refuse such a stream at open).
+pub(crate) fn lz4_shape_warnings(data: &[u8]) -> Vec<String> {
+    const MAGIC: u32 = 0x184D_2204;
+    const LEGACY: u32 = 0x184C_2102;
+    let mut warnings = Vec::new();
+    let mut pos = 0usize;
+    let mut frames = 0usize;
+    let mut skippable = 0usize;
+    let mut skippable_bytes = 0u64;
+    let mut legacy = 0usize;
+    let u32at = |data: &[u8], pos: usize| -> Option<u32> {
+        data.get(pos..pos + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    while pos < data.len() {
+        let Some(magic) = u32at(data, pos) else { break };
+        pos += 4;
+        if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+            let Some(size) = u32at(data, pos) else { break };
+            pos += 4;
+            skippable += 1;
+            skippable_bytes += size as u64;
+            match pos.checked_add(size as usize).filter(|&e| e <= data.len()) {
+                Some(end) => pos = end,
+                None => break,
+            }
+        } else if magic == MAGIC {
+            frames += 1;
+            let Some(&flg) = data.get(pos) else { break };
+            if data.get(pos + 1).is_none() {
+                break;
+            }
+            pos += 2;
+            if flg & 0x08 != 0 {
+                pos += 8; // content size
+            }
+            if flg & 0x01 != 0 {
+                pos += 4; // dictionary id
+            }
+            pos += 1; // header checksum
+            loop {
+                let Some(header) = u32at(data, pos) else {
+                    pos = data.len();
+                    break;
+                };
+                pos += 4;
+                if header == 0 {
+                    break;
+                }
+                let size = (header & 0x7FFF_FFFF) as usize;
+                match pos.checked_add(size).filter(|&e| e <= data.len()) {
+                    Some(end) => pos = end,
+                    None => {
+                        pos = data.len();
+                        break;
+                    }
+                }
+                if flg & 0x10 != 0 {
+                    pos += 4; // block checksum
+                }
+            }
+            if flg & 0x04 != 0 {
+                pos += 4; // content checksum
+            }
+            if pos > data.len() {
+                break;
+            }
+        } else if magic == LEGACY {
+            frames += 1;
+            legacy += 1;
+            // Legacy blocks run until EOF or a following
+            // frame magic where a block size would sit.
+            loop {
+                if pos >= data.len() {
+                    break;
+                }
+                if let Some(next) = u32at(data, pos) {
+                    if next == MAGIC
+                        || next == LEGACY
+                        || (0x184D_2A50..=0x184D_2A5F).contains(&next)
+                    {
+                        break;
+                    }
+                }
+                let Some(size) = u32at(data, pos) else { break };
+                pos += 4;
+                match pos.checked_add(size as usize).filter(|&e| e <= data.len()) {
+                    Some(end) => pos = end,
+                    None => {
+                        pos = data.len();
+                        break;
+                    }
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    if skippable > 0 {
+        warnings.push(format!(
+            "{skippable} skippable LZ4 frame(s) carrying {skippable_bytes} hidden byte(s) (skipped by readers, not part of the file)"
+        ));
+    }
+    if frames > 1 {
+        warnings.push(format!(
+            "concatenated LZ4 stream: {frames} frames decoded as one file"
+        ));
+    }
+    if legacy > 0 {
+        warnings.push("legacy LZ4 frame format (no checksums)".to_string());
+    }
+    warnings
 }
 
 /// Whether an entry is password-protected, as far as we can tell
@@ -901,6 +1154,47 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Decoded-payload cache for one multi-entry operation
+/// (integrity test, extraction, conversion). DEB/RPM/LZ4
+/// entry reads decode the whole payload stream and re-list
+/// it; CAB reads re-list the cabinet. Doing that per entry
+/// made those operations quadratic in entry count — a
+/// many-entry package could hang the integrity test on
+/// repeated decompression of the same bytes. One cache per
+/// operation decodes/lists once and slices every entry
+/// from it; a single-entry read uses a fresh cache, so
+/// listing-only docs never retain a decoded payload.
+#[derive(Default)]
+pub(crate) struct PayloadCache {
+    inner: Option<std::sync::Arc<Vec<u8>>>,
+    tar_entries: Option<std::sync::Arc<Vec<crabby_core::tar::TarEntry>>>,
+    container_entries: Option<std::sync::Arc<Vec<crabby_core::containers::ContainerEntry>>>,
+    cab_entries: Option<std::sync::Arc<Vec<crabby_core::cab::CabEntry>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAYLOAD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: payload decodes/listings performed through
+/// [`PayloadCache`] on this thread since the last reset.
+#[cfg(test)]
+pub(crate) fn payload_decode_count(reset: bool) -> usize {
+    PAYLOAD_DECODES.with(|count| {
+        let value = count.get();
+        if reset {
+            count.set(0);
+        }
+        value
+    })
+}
+
+#[cfg(test)]
+fn note_payload_decode() {
+    PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+}
+
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
         Self::open_path_with_password(path, None)
@@ -1052,7 +1346,31 @@ impl ArchiveDoc {
                 "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
             )));
         }
-        let probe = probe_archive(&display_name, &data);
+        let mut probe = probe_archive(&display_name, &data);
+        // Shape facts the probe's signature-level walk does
+        // not establish for the package/container formats:
+        // cabinet set membership, trailing/aliased/hidden
+        // cabinet bytes, skippable/concatenated LZ4 frames.
+        // Named in the probe so no surface presents such a
+        // file as a plain complete archive.
+        let shape_warnings = match format {
+            ArchiveKind::Cab => cab_shape_warnings(&data),
+            ArchiveKind::Lz4 => lz4_shape_warnings(&data),
+            _ => Vec::new(),
+        };
+        for warning in shape_warnings {
+            if !probe.warnings.contains(&warning) {
+                probe.warnings.push(warning);
+            }
+        }
+        // Probe warnings embed archive-controlled names
+        // (maintainer scripts, signatures): one warning is
+        // one line, whatever the package claims.
+        probe.warnings = probe
+            .warnings
+            .iter()
+            .map(|w| sanitize_metadata_line(w))
+            .collect();
         Ok(Self {
             path: None,
             display_name,
@@ -1173,7 +1491,7 @@ impl ArchiveDoc {
     /// with no package metadata. Metadata that fails to parse
     /// is reported as such, not omitted.
     pub fn package_lines(&self) -> Vec<String> {
-        match self.format {
+        let lines = match self.format {
             ArchiveKind::Deb => match crabby_core::deb::deb_info(&self.data) {
                 Ok(info) => {
                     let mut lines = vec![
@@ -1272,12 +1590,25 @@ impl ArchiveDoc {
                             if list_only == 1 { "y" } else { "ies" }
                         ));
                     }
+                    lines.extend(cab_shape_warnings(&self.data));
                     lines
                 }
                 Err(e) => vec![format!("Cabinet metadata unreadable: {e}")],
             },
+            // LZ4 has no package identity, but its stream
+            // shape (skippable/concatenated/legacy frames) is
+            // metadata a reader must not silently swallow.
+            ArchiveKind::Lz4 => lz4_shape_warnings(&self.data),
             _ => Vec::new(),
-        }
+        };
+        // Every field above is archive-controlled: one
+        // returned line is one line, with no forged extra
+        // lines or terminal escapes (see
+        // `sanitize_metadata_line`).
+        lines
+            .iter()
+            .map(|line| sanitize_metadata_line(line))
+            .collect()
     }
 
     /// Filter by `query` (see [`entry_matches_query`] for the
@@ -1308,6 +1639,74 @@ impl ArchiveDoc {
         self.read_entry_with_password(index, None)
     }
 
+    /// The decoded payload stream for DEB (data tar), RPM
+    /// (cpio), or LZ4 (inner stream), through `cache`.
+    fn cached_inner(&self, cache: &mut PayloadCache) -> Result<std::sync::Arc<Vec<u8>>> {
+        if let Some(inner) = &cache.inner {
+            return Ok(inner.clone());
+        }
+        #[cfg(test)]
+        note_payload_decode();
+        let inner = match self.format {
+            ArchiveKind::Deb => crabby_core::deb::deb_payload(&self.data)?,
+            ArchiveKind::Rpm => crabby_core::rpm::rpm_payload(&self.data)?,
+            ArchiveKind::Lz4 => crabby_core::lz4::decode_lz4_capped(
+                &self.data,
+                wrapper_decode_cap(self.data.len() as u64),
+            )?,
+            _ => return Err(ArchiveError::Unsupported("archive format")),
+        };
+        let inner = std::sync::Arc::new(inner);
+        cache.inner = Some(inner.clone());
+        Ok(inner)
+    }
+
+    fn cached_tar_entries(
+        &self,
+        cache: &mut PayloadCache,
+        inner: &[u8],
+    ) -> Result<std::sync::Arc<Vec<crabby_core::tar::TarEntry>>> {
+        if let Some(entries) = &cache.tar_entries {
+            return Ok(entries.clone());
+        }
+        let entries = std::sync::Arc::new(crabby_core::tar::list_tar(inner)?);
+        cache.tar_entries = Some(entries.clone());
+        Ok(entries)
+    }
+
+    fn cached_container_entries(
+        &self,
+        cache: &mut PayloadCache,
+        inner: &[u8],
+    ) -> Result<std::sync::Arc<Vec<crabby_core::containers::ContainerEntry>>> {
+        if let Some(entries) = &cache.container_entries {
+            return Ok(entries.clone());
+        }
+        #[cfg(test)]
+        note_payload_decode();
+        let entries = std::sync::Arc::new(match self.format {
+            ArchiveKind::Rpm => crabby_core::containers::list_cpio(inner)?,
+            ArchiveKind::Core(format) => crabby_core::archive::list_container(format, inner)?,
+            _ => return Err(ArchiveError::Unsupported("archive format")),
+        });
+        cache.container_entries = Some(entries.clone());
+        Ok(entries)
+    }
+
+    fn cached_cab_entries(
+        &self,
+        cache: &mut PayloadCache,
+    ) -> Result<std::sync::Arc<Vec<crabby_core::cab::CabEntry>>> {
+        if let Some(entries) = &cache.cab_entries {
+            return Ok(entries.clone());
+        }
+        #[cfg(test)]
+        note_payload_decode();
+        let entries = std::sync::Arc::new(crabby_core::cab::list_cab(&self.data)?);
+        cache.cab_entries = Some(entries.clone());
+        Ok(entries)
+    }
+
     /// [`ArchiveDoc::read_entry`] with an optional password
     /// (raw bytes; for a typed password, its UTF-8 encoding —
     /// 7z passwords are Unicode and are hashed as UTF-16LE, so
@@ -1326,6 +1725,19 @@ impl ArchiveDoc {
         &self,
         index: usize,
         password: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        self.read_entry_cached(index, password, &mut PayloadCache::default())
+    }
+
+    /// [`ArchiveDoc::read_entry_with_password`] through a
+    /// caller-held [`PayloadCache`], for multi-entry
+    /// operations that must not re-decode the payload per
+    /// entry.
+    pub(crate) fn read_entry_cached(
+        &self,
+        index: usize,
+        password: Option<&[u8]>,
+        cache: &mut PayloadCache,
     ) -> Result<Vec<u8>> {
         let entry = self
             .entries
@@ -1421,10 +1833,7 @@ impl ArchiveDoc {
             // Read through the same container listing the user
             // saw (a plain `.a` lists its ar members; a `.deb`
             // is ArchiveKind::Deb and lists its payload).
-            let entries = crabby_core::archive::list_container(
-                self.format.core_format().unwrap(),
-                &self.data,
-            )?;
+            let entries = self.cached_container_entries(cache, &self.data)?;
             let listed = entries
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
@@ -1433,31 +1842,44 @@ impl ArchiveDoc {
             }
             crabby_core::containers::read_container_entry(&self.data, listed)?
         } else if self.format == ArchiveKind::Cab {
-            let listed = crabby_core::cab::list_cab(&self.data)?;
+            let listed = self.cached_cab_entries(cache)?;
             let listed = listed
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
             crabby_core::cab::read_cab_entry(&self.data, listed)?
         } else if self.format == ArchiveKind::Deb {
-            crabby_core::deb::read_deb_entry(&self.data, index)?
+            // Through the cached payload tar: the same
+            // listing the user saw, decoded once per
+            // operation instead of once per entry.
+            let inner = self.cached_inner(cache)?;
+            let listed = self.cached_tar_entries(cache, &inner)?;
+            let listed = listed
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crabby_core::tar::read_tar_entry(&inner, listed)?
         } else if self.format == ArchiveKind::Rpm {
-            crabby_core::rpm::read_rpm_entry(&self.data, index)?
+            let inner = self.cached_inner(cache)?;
+            let listed = self.cached_container_entries(cache, &inner)?;
+            let listed = listed
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if listed.is_link() {
+                return Err(link_refusal(entry));
+            }
+            crabby_core::containers::read_container_entry(&inner, listed)?
         } else if self.format == ArchiveKind::Lz4 {
-            // Re-decode the stream (bounded, budget-checked at
-            // open) and read through the same tar/single-file
-            // split the listing used.
-            let inner = crabby_core::lz4::decode_lz4_capped(
-                &self.data,
-                crabby_core::archive::ExtractionLimits::default().max_total_bytes,
-            )?;
+            // Decode the stream (ratio-capped, budget-checked
+            // at open) through the cache and read through the
+            // same tar/single-file split the listing used.
+            let inner = self.cached_inner(cache)?;
             if crabby_core::tar::looks_like_tar(&inner) {
-                let listed = crabby_core::tar::list_tar(&inner)?;
+                let listed = self.cached_tar_entries(cache, &inner)?;
                 let listed = listed
                     .get(index)
                     .ok_or(ArchiveError::Invalid("archive entry index"))?;
                 crabby_core::tar::read_tar_entry(&inner, listed)?
             } else if index == 0 {
-                inner
+                (*inner).clone()
             } else {
                 return Err(ArchiveError::Invalid("archive entry index"));
             }
@@ -1590,6 +2012,9 @@ impl ArchiveDoc {
             }
         }
         let mut results = Vec::new();
+        // One payload cache for the whole test: DEB/RPM/LZ4/
+        // CAB payloads decode/list once, not per entry.
+        let mut cache = PayloadCache::default();
         for entry in &self.entries {
             let status = if entry.is_dir {
                 EntryStatus::Directory
@@ -1600,7 +2025,7 @@ impl ArchiveDoc {
             } else if let Some(e) = &budget_error {
                 EntryStatus::Failed(format!("not tested: {e}"))
             } else {
-                match self.read_entry_with_password(entry.index, password) {
+                match self.read_entry_cached(entry.index, password, &mut cache) {
                     Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
                     Ok(bytes) => EntryStatus::Failed(format!(
                         "size mismatch: listed {}, decoded {}",
@@ -1611,6 +2036,41 @@ impl ArchiveDoc {
                 }
             };
             results.push((entry.name.clone(), status));
+        }
+        // DEB md5sums are the package's own corruption check:
+        // a payload file that decode-checks but does not
+        // match its recorded MD5 (or is missing entirely) is
+        // a failed integrity test, not a clean one. This
+        // used to go unverified, so a tampered payload
+        // tested clean.
+        if self.format == ArchiveKind::Deb && budget_error.is_none() {
+            match crabby_core::deb::verify_deb_md5sums(&self.data) {
+                Ok(Some(report)) if !report.is_clean() => {
+                    for path in report.mismatched.iter().chain(report.missing.iter()) {
+                        let reason = if report.mismatched.contains(path) {
+                            format!(
+                                "md5sums mismatch: payload does not match recorded MD5 for {path}"
+                            )
+                        } else {
+                            format!("md5sums lists {path} but the payload does not carry it")
+                        };
+                        match results
+                            .iter_mut()
+                            .find(|(name, _)| name.trim_start_matches("./") == path.as_str())
+                        {
+                            Some((_, status)) => *status = EntryStatus::Failed(reason),
+                            None => results.push((path.clone(), EntryStatus::Failed(reason))),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    results.push((
+                        "md5sums".to_string(),
+                        EntryStatus::Failed(format!("md5sums unreadable: {e}")),
+                    ));
+                }
+            }
         }
         IntegrityReport { results }
     }
@@ -1892,6 +2352,9 @@ impl ArchiveDoc {
         // files/directories this extraction created; a file it
         // replaced under Overwrite::Replace cannot be restored
         // and that limit is documented, not hidden.)
+        // One payload cache across verify and write passes:
+        // package payloads decode once per extraction.
+        let mut cache = PayloadCache::default();
         for (entry, path, _) in &plan {
             if entry.is_dir {
                 continue;
@@ -1899,7 +2362,7 @@ impl ArchiveDoc {
             if path.exists() && overwrite == Overwrite::Skip {
                 continue;
             }
-            let bytes = self.read_entry_with_password(entry.index, password)?;
+            let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
             if bytes.len() as u64 != entry.size {
                 return Err(ArchiveError::Invalid(
                     "decoded entry size does not match the listing",
@@ -1925,7 +2388,7 @@ impl ArchiveDoc {
                     report.skipped.push(path.clone());
                     continue;
                 }
-                let bytes = self.read_entry_with_password(entry.index, password)?;
+                let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
                 if bytes.len() as u64 != entry.size {
                     return Err(ArchiveError::Invalid(
                         "decoded entry size does not match the listing",
@@ -2122,9 +2585,10 @@ fn tar_entry_views(data: &[u8], method: &str) -> Result<Vec<EntryView>> {
 }
 
 /// Views for already-listed tar entries. `packed_known` is false
-/// when the tar arrived inside a compressed package payload
-/// (`.deb` data member): per-entry packed sizes are not stored
-/// there and must not be invented from the unpacked tar.
+/// when the tar arrived inside a compressed wrapper/package
+/// payload (`.deb` data member, LZ4/gzip/xz/bzip2/zstd tar):
+/// per-entry packed sizes are not stored there and must not be
+/// invented from the unpacked tar.
 fn tar_views(
     listed: Vec<crabby_core::tar::TarEntry>,
     method: &str,
@@ -2395,15 +2859,20 @@ fn build_entries(
             false,
         )),
         ArchiveKind::Lz4 => {
-            let inner = crabby_core::lz4::decode_lz4_capped(
-                data,
-                crabby_core::archive::ExtractionLimits::default().max_total_bytes,
-            )?;
+            // Ratio-bounded decode cap: a bomb stream is
+            // refused during decode, not after allocating
+            // its full expansion (see `wrapper_decode_cap`).
+            let inner =
+                crabby_core::lz4::decode_lz4_capped(data, wrapper_decode_cap(data.len() as u64))?;
             let budget = ExtractionBudget::default();
             budget.check_single(inner.len() as u64, None)?;
             budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
             if crabby_core::tar::looks_like_tar(&inner) {
-                tar_entry_views(&inner, "LZ4")
+                // Per-entry packed sizes are not stored in a
+                // wrapper stream; reporting the unpacked tar
+                // stored size invented a denominator that
+                // laundered ratio/health checks.
+                tar_views(crabby_core::tar::list_tar(&inner)?, "LZ4", false)
             } else {
                 // Single wrapped file: name it from the stream
                 // name (`notes.txt.lz4` -> `notes.txt`), never
@@ -2564,10 +3033,7 @@ fn build_entries(
             // during inflate.
             let (inner, name, mtime) = match format {
                 ArchiveKind::Core(ArchiveFormat::Gzip) => (
-                    crabby_core::tar::gunzip_capped(
-                        data,
-                        crabby_core::archive::ExtractionLimits::default().max_total_bytes,
-                    )?,
+                    crabby_core::tar::gunzip_capped(data, wrapper_decode_cap(data.len() as u64))?,
                     crabby_core::tar::gzip_filename(data),
                     crabby_core::tar::gzip_mtime(data)
                         .filter(|&m| m != 0)
@@ -2588,7 +3054,10 @@ fn build_entries(
             budget.check_single(inner.len() as u64, None)?;
             budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
             if crabby_core::tar::looks_like_tar(&inner) {
-                tar_entry_views(&inner, format.label())
+                // As with LZ4/DEB: wrapper streams store no
+                // per-entry packed size; never invent one
+                // from the unpacked tar.
+                tar_views(crabby_core::tar::list_tar(&inner)?, format.label(), false)
             } else {
                 Ok(vec![EntryView {
                     index: 0,
@@ -3034,6 +3503,71 @@ impl ArchiveDoc {
         }
     }
 
+    /// What a conversion to a plain archive silently drops
+    /// for package/container formats: identity, maintainer
+    /// scripts, signatures, unknown members, cabinet/LZ4
+    /// stream shape. The converted bytes carry only payload
+    /// entries, so the report must name the loss instead of
+    /// presenting the output as the package in another
+    /// container. Empty for formats with nothing to drop.
+    pub(crate) fn conversion_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.format {
+            ArchiveKind::Deb => {
+                if let Ok(info) = crabby_core::deb::deb_info(&self.data) {
+                    warnings.push(format!(
+                        "DEB package metadata ({} {} ({}), control archive) is not carried into the converted archive",
+                        info.package, info.version, info.architecture
+                    ));
+                    if !info.maintainer_scripts.is_empty() {
+                        warnings.push(format!(
+                            "maintainer scripts dropped (never executed): {}",
+                            info.maintainer_scripts.join(", ")
+                        ));
+                    }
+                    if !info.unverified_signatures.is_empty() {
+                        warnings.push(format!(
+                            "package signatures dropped (they were not verified): {}",
+                            info.unverified_signatures.join(", ")
+                        ));
+                    }
+                    if !info.unknown_members.is_empty() {
+                        warnings.push(format!(
+                            "unknown package members dropped: {}",
+                            info.unknown_members.join(", ")
+                        ));
+                    }
+                }
+            }
+            ArchiveKind::Rpm => {
+                if let Ok(info) = crabby_core::rpm::rpm_info(&self.data) {
+                    warnings.push(format!(
+                        "RPM package metadata ({}) is not carried into the converted archive",
+                        info.nevra()
+                    ));
+                    if !info.unverified_signatures.is_empty() {
+                        warnings.push(format!(
+                            "package signatures dropped (they were not verified): {}",
+                            info.unverified_signatures.join(", ")
+                        ));
+                    }
+                }
+            }
+            ArchiveKind::Cab => {
+                warnings.push(
+                    "cabinet folder structure is not carried into the converted archive"
+                        .to_string(),
+                );
+                warnings.extend(cab_shape_warnings(&self.data));
+            }
+            ArchiveKind::Lz4 => {
+                warnings.extend(lz4_shape_warnings(&self.data));
+            }
+            _ => {}
+        }
+        warnings.iter().map(|w| sanitize_metadata_line(w)).collect()
+    }
+
     /// Listing-only convert preflight for `indices` (`None` =
     /// every entry). Never decodes, never writes.
     pub fn convert_plan(&self, indices: Option<&[usize]>) -> ConvertPlan {
@@ -3196,12 +3730,13 @@ impl ArchiveDoc {
             )));
         }
         let mut items: Vec<CreateItem> = Vec::with_capacity(plan.indices.len());
+        let mut cache = PayloadCache::default();
         for &index in &plan.indices {
             let entry = &self.entries[index];
             let data = if entry.is_dir {
                 Vec::new()
             } else {
-                self.read_entry_with_password(index, password)?
+                self.read_entry_cached(index, password, &mut cache)?
             };
             items.push(CreateItem {
                 archive_name: entry.name.clone(),
@@ -3234,7 +3769,7 @@ impl ArchiveDoc {
             bytes_out: bytes.len() as u64,
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
-            warnings: Vec::new(),
+            warnings: self.conversion_warnings(),
         };
         Ok((bytes, report))
     }

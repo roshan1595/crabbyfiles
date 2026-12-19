@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::analysis::{unsafe_entry_name, windows_hostile_name};
+use crate::analysis::{destination_key, unsafe_entry_name, windows_hostile_name};
 use crate::{classify_link_target, ratio_budget_refuses, ArchiveDoc, CreateItem, EntryView};
 
 /// Cap on entries/headers examined by any audit walk. Matches
@@ -134,6 +134,17 @@ pub fn classify_entry_name(name: &str) -> NameClass {
     }
     if unsafe_entry_name(name) {
         return NameClass::Unsafe("absolute, drive-letter, control-byte, or .. name");
+    }
+    // Root spellings: `./` is the payload-root directory
+    // entry real RPM/DEB packages carry; a bare `.` (or
+    // `./` naming a file, which callers judge by kind) has
+    // no destination component at all.
+    if destination_key(name).is_empty() {
+        return if name.ends_with('/') {
+            NameClass::Safe
+        } else {
+            NameClass::Unsafe("name has no destination component")
+        };
     }
     let components: Vec<&str> = name
         .trim_end_matches('/')
@@ -1662,6 +1673,146 @@ impl StrictAudit {
     }
 }
 
+/// Walk a CAB/LZ4/RPM/DEB package/container through the
+/// same listing builder the app opens it with, then judge
+/// that listing as extraction destinations. These formats
+/// used to audit signature-only (DEB: ar members only), so
+/// truncated magic audited refusal-free and payload
+/// traversal/links/list-only folders produced no findings
+/// at all. Decoding is bounded by the same caps as open
+/// (LZ4/gzip ratio-bounded, package payloads ratio-checked
+/// in core), so the audit cannot be made to allocate a
+/// bomb either. A structure the reader refuses is a
+/// refusal finding here, never a clean signature.
+fn audit_package(
+    kind: &'static str,
+    archive_kind: crate::ArchiveKind,
+    file_name: &str,
+    data: &[u8],
+) -> (Vec<Finding>, bool, Option<usize>, bool) {
+    let mut f = Findings::default();
+    if archive_kind == crate::ArchiveKind::Deb {
+        let a = audit_ar(data);
+        for finding in a.findings {
+            f.push(finding.severity, finding.code, finding.message);
+        }
+        f.truncated |= a.findings_truncated;
+        f.info(
+            "audit.deb-payload-walked",
+            "DEB package: ar members and data payload walked; maintainer scripts are listed only, never executed".into(),
+        );
+    }
+    let examined = match crate::build_entries(archive_kind, file_name, data, None) {
+        Ok(entries) => {
+            let examined = entries.len();
+            if examined > crate::MAX_LISTED_ENTRIES {
+                f.refusal(
+                    "audit.too-many-entries",
+                    format!(
+                        "{kind} lists {examined} entries, over the {} entry cap",
+                        crate::MAX_LISTED_ENTRIES
+                    ),
+                );
+            }
+            let dest = audit_destinations(&entries);
+            for finding in dest.findings {
+                f.push(finding.severity, finding.code, finding.message);
+            }
+            f.truncated |= dest.findings_truncated;
+            // Whole-archive ratio: per-entry packed sizes are
+            // unknown for these formats, so judge the total
+            // against the package bytes exactly as extract /
+            // convert / integrity do.
+            if let Some(total) = dest.totals.total_unpacked {
+                if crate::ratio_budget_refuses(total, Some(data.len() as u64)) {
+                    f.refusal(
+                        "audit.extreme-ratio",
+                        format!(
+                            "{kind} unpacks to {total} bytes from {} package bytes; decompression-bomb ratio budget refuses it",
+                            data.len()
+                        ),
+                    );
+                }
+            }
+            Some(examined)
+        }
+        Err(e) => {
+            f.refusal(
+                "audit.unreadable",
+                format!("{kind} structure unreadable: {e}"),
+            );
+            None
+        }
+    };
+    // Stream/package shape facts beyond the listing.
+    let shape_warnings = match archive_kind {
+        crate::ArchiveKind::Cab => crate::cab_shape_warnings(data),
+        crate::ArchiveKind::Lz4 => crate::lz4_shape_warnings(data),
+        _ => Vec::new(),
+    };
+    for warning in shape_warnings {
+        f.warning("audit.shape", crate::sanitize_metadata_line(&warning));
+    }
+    match archive_kind {
+        crate::ArchiveKind::Deb => {
+            if let Ok(info) = crabby_core::deb::deb_info(data) {
+                if !info.maintainer_scripts.is_empty() {
+                    f.warning(
+                        "audit.maintainer-scripts",
+                        format!(
+                            "maintainer scripts present ({}); listed only, never executed",
+                            info.maintainer_scripts.join(", ")
+                        ),
+                    );
+                }
+                if !info.unverified_signatures.is_empty() {
+                    f.info(
+                        "audit.unverified-signatures",
+                        format!(
+                            "package signatures present but not verified (no keyring): {}",
+                            info.unverified_signatures.join(", ")
+                        ),
+                    );
+                }
+                if !info.unknown_members.is_empty() {
+                    f.warning(
+                        "audit.unknown-members",
+                        format!(
+                            "unknown package members (not interpreted): {}",
+                            info.unknown_members.join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+        crate::ArchiveKind::Rpm => {
+            if let Ok(info) = crabby_core::rpm::rpm_info(data) {
+                if !info.unverified_signatures.is_empty() {
+                    f.info(
+                        "audit.unverified-signatures",
+                        format!(
+                            "package signatures present but not verified (no keyring): {}",
+                            info.unverified_signatures.join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    // Findings embed archive-controlled names; keep each
+    // message one line.
+    let findings = f
+        .list
+        .into_iter()
+        .map(|finding| Finding {
+            message: crate::sanitize_metadata_line(&finding.message),
+            ..finding
+        })
+        .collect();
+    (findings, f.truncated, examined, false)
+}
+
 /// Audit raw archive bytes by magic. `file_name` is used only
 /// for the split-volume finding. Formats whose internals this
 /// module does not walk (7z, RAR, xz/bzip2/zstd bodies, ISO)
@@ -1707,46 +1858,26 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
             Some(a.entries_walked),
             a.scan_capped,
         )
-    } else if crabby_core::deb::is_deb(data) {
-        // The ar member table is walked; the payload tar and
-        // control metadata are validated by the deb reader at
-        // open, not re-walked here.
-        let a = audit_ar(data);
-        let mut findings = a.findings;
-        findings.push(Finding::new(
-            Severity::Info,
-            "audit.deb-payload-not-walked",
-            "DEB package: ar members walked; data/control payloads not audited here".into(),
-        ));
-        (
-            "DEB",
-            findings,
-            a.findings_truncated,
-            Some(a.members_walked),
-            a.scan_capped,
-        )
-    } else if crabby_core::cab::is_cab(data)
+    } else if crabby_core::deb::is_deb(data)
+        || crabby_core::cab::is_cab(data)
         || crabby_core::rpm::is_rpm(data)
         || crabby_core::lz4::is_lz4(data)
     {
-        let kind = if crabby_core::cab::is_cab(data) {
-            "CAB"
+        // Package/container formats are walked through the
+        // real listing builder (see `audit_package`), in the
+        // same detection order as `ArchiveKind::detect`.
+        let (kind, archive_kind) = if crabby_core::cab::is_cab(data) {
+            ("CAB", crate::ArchiveKind::Cab)
+        } else if crabby_core::deb::is_deb(data) {
+            ("DEB", crate::ArchiveKind::Deb)
         } else if crabby_core::rpm::is_rpm(data) {
-            "RPM"
+            ("RPM", crate::ArchiveKind::Rpm)
         } else {
-            "LZ4"
+            ("LZ4", crate::ArchiveKind::Lz4)
         };
-        (
-            kind,
-            vec![Finding::new(
-                Severity::Info,
-                "audit.signature-only",
-                format!("{kind} signature recognized; structure not audited here"),
-            )],
-            false,
-            None,
-            false,
-        )
+        let (findings, truncated, examined, capped) =
+            audit_package(kind, archive_kind, file_name, data);
+        (kind, findings, truncated, examined, capped)
     } else if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
         let a = audit_ar(data);
         (
@@ -1861,13 +1992,20 @@ impl ArchiveDoc {
         } else {
             let bytes = audit_archive_bytes(&self.display_name, self.retained_bytes());
             // The byte walk's split finding duplicates the
-            // probe's; keep the structural findings only.
-            out.findings.extend(
-                bytes
-                    .findings
-                    .into_iter()
-                    .filter(|f| !f.code.starts_with("split.")),
-            );
+            // probe's, and its destination findings duplicate
+            // the listing audit above (the package walk now
+            // judges the same listing); keep the structural
+            // findings only, and drop exact duplicates.
+            let mut seen: std::collections::HashSet<(&'static str, String)> = out
+                .findings
+                .iter()
+                .map(|f| (f.code, f.message.clone()))
+                .collect();
+            out.findings.extend(bytes.findings.into_iter().filter(|f| {
+                !f.code.starts_with("split.")
+                    && !f.code.starts_with("dest.")
+                    && seen.insert((f.code, f.message.clone()))
+            }));
             out.findings_truncated |= bytes.findings_truncated;
             out.scan_capped = bytes.scan_capped;
         }
@@ -1917,7 +2055,9 @@ mod tests {
         ] {
             let audit = audit_archive_bytes(name, &bytes);
             assert_eq!(audit.kind, kind, "{name}");
-            assert_eq!(audit.refusals(), 0, "{name}: {:?}", audit.findings);
+            // Magic alone is a truncated structure, not a
+            // clean signature: the walk must refuse it.
+            assert!(audit.refusals() > 0, "{name}: {:?}", audit.findings);
         }
         let doc = crate::sample_deb_archive();
         let audit = doc.strict_audit();
@@ -1925,7 +2065,7 @@ mod tests {
         assert!(audit
             .findings
             .iter()
-            .any(|f| f.code == "audit.deb-payload-not-walked"));
+            .any(|f| f.code == "audit.deb-payload-walked"));
     }
 
     #[test]

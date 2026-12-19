@@ -414,6 +414,7 @@ impl VtStream {
         if self.state != State::Ground {
             let what = self.state.what();
             let buffered = self.state.buffered();
+            self.note_aborted_dropped();
             self.state = State::Ground;
             self.emit(
                 StreamEvent::Aborted {
@@ -460,6 +461,21 @@ impl VtStream {
 
     /// Ground-state byte: text, control, or sequence introducer.
     fn ground(&mut self, byte: u8, report: &mut FeedReport) {
+        // A held UTF-8 lead byte owns the next byte if it is a
+        // continuation (0x80..=0xBF) — even when that byte is
+        // also in the C1 range (Ā, Р, …). Anything else breaks
+        // the character: the lead is invalid *here*, in order,
+        // and must not join with bytes after a sequence.
+        if !self.utf8_tail.is_empty() {
+            if (0x80..=0xBF).contains(&byte) {
+                self.text_byte(byte, report);
+                return;
+            }
+            let n = self.utf8_tail.len();
+            self.utf8_tail.clear();
+            self.flush_text_now(report);
+            self.emit(StreamEvent::InvalidBytes(n), report);
+        }
         match byte {
             0x1B => {
                 self.flush_text_now(report);
@@ -548,9 +564,23 @@ impl VtStream {
         }
     }
 
+    /// Bytes dropped past a string cap belong in the stats
+    /// even when the string aborts instead of completing.
+    fn note_aborted_dropped(&mut self) {
+        let dropped = match &self.state {
+            State::Str { dropped, .. } | State::StrEsc { dropped, .. } => *dropped,
+            _ => 0,
+        };
+        self.stats.dropped_payload_bytes = self
+            .stats
+            .dropped_payload_bytes
+            .saturating_add(dropped as u64);
+    }
+
     fn abort(&mut self, reason: AbortReason, report: &mut FeedReport) {
         let what = self.state.what();
         let buffered = self.state.buffered();
+        self.note_aborted_dropped();
         self.state = State::Ground;
         self.emit(
             StreamEvent::Aborted {
@@ -591,6 +621,8 @@ impl VtStream {
                                 report,
                             );
                         }
+                        self.stats.dropped_payload_bytes =
+                            self.stats.dropped_payload_bytes.saturating_add(1);
                         // Drop the rest of this escape by staying
                         // in intermediates with a full buffer;
                         // final byte still completes it.
@@ -660,15 +692,17 @@ impl VtStream {
                 0x20..=0x2F => {
                     if intermediates.len() < MAX_ESC_INTERMEDIATES {
                         intermediates.push(byte);
-                    } else if !oversized {
-                        oversized = true;
-                        self.emit(
-                            StreamEvent::Oversized {
-                                what: "csi",
-                                cap: MAX_ESC_INTERMEDIATES,
-                            },
-                            report,
-                        );
+                    } else {
+                        if !oversized {
+                            oversized = true;
+                            self.emit(
+                                StreamEvent::Oversized {
+                                    what: "csi",
+                                    cap: MAX_ESC_INTERMEDIATES,
+                                },
+                                report,
+                            );
+                        }
                         self.stats.dropped_payload_bytes =
                             self.stats.dropped_payload_bytes.saturating_add(1);
                     }
@@ -873,19 +907,28 @@ impl VtStream {
 }
 
 /// Numeric OSC command (`52` in `52;c;…`), saturating; `None`
-/// when the payload does not start with digits.
+/// when the payload does not start with a command number.
+/// The number must be delimited (end of payload or `;`):
+/// `52abc` is not OSC 52. Leading zeros are skipped properly,
+/// so `00052;c;…` is still the clipboard command and cannot
+/// be padded into a lower-risk classification.
 pub fn parse_osc_command(payload: &[u8]) -> Option<u32> {
     let mut value: u32 = 0;
-    let mut any = false;
-    for &b in payload.iter().take(10) {
-        if b.is_ascii_digit() {
-            any = true;
-            value = value.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-        } else {
+    let mut digits = 0usize;
+    for &b in payload {
+        if !b.is_ascii_digit() {
             break;
         }
+        digits += 1;
+        value = value.saturating_mul(10).saturating_add(u32::from(b - b'0'));
     }
-    any.then_some(value)
+    if digits == 0 {
+        return None;
+    }
+    match payload.get(digits) {
+        None | Some(b';') => Some(value),
+        Some(_) => None,
+    }
 }
 
 fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
@@ -894,7 +937,9 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
         Some(7) => SequenceKind::WorkingDirectory,
         Some(8) => SequenceKind::Hyperlink,
         Some(9) => {
-            if payload.starts_with(b"9;9") {
+            // OSC 9;9;<cwd> is ConEmu cwd; OSC 9;99;… is a
+            // notification whose text starts with "99;".
+            if payload.starts_with(b"9;9;") || payload == b"9;9" {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::Notification
@@ -902,12 +947,13 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
         }
         Some(52) => SequenceKind::Clipboard,
         Some(133 | 633) => SequenceKind::ShellIntegration,
-        Some(4 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 104 | 110 | 111 | 112) => {
-            SequenceKind::Color
-        }
+        Some(
+            4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 104 | 105 | 110 | 111 | 112
+            | 113 | 114 | 115 | 116 | 117 | 118 | 119,
+        ) => SequenceKind::Color,
         Some(99 | 777) => SequenceKind::Notification,
         Some(1337) => {
-            if payload.starts_with(b"1337;CurrentDir") {
+            if payload.starts_with(b"1337;CurrentDir=") {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::OscOther
@@ -918,33 +964,36 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
 }
 
 /// Classify a completed CSI by final byte + private marker,
-/// mirroring the one-shot scanner's vocabulary.
+/// mirroring the one-shot scanner's vocabulary (`vt.rs`):
+/// queries first, because several share finals with benign
+/// operations and the distinction is exactly the
+/// response-injection risk.
 pub fn classify_csi(params: &[u8], intermediates: &[u8], final_byte: u8) -> SequenceKind {
+    let private = params
+        .first()
+        .copied()
+        .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
+    match (private, intermediates, final_byte) {
+        // DA1/DA2/DA3, DSR, DECRQM ($p), DECRPM ($r), CPR (R).
+        (_, _, b'c') | (_, _, b'n') | (_, _, b'R') => return SequenceKind::Query,
+        (_, [b'$'], b'p') | (_, [b'$'], b'r') => return SequenceKind::Query,
+        // Kitty keyboard query CSI ? flags u; CSI > … u pushes.
+        (Some(b'?'), _, b'u') => return SequenceKind::Query,
+        _ => {}
+    }
     match final_byte {
-        b'm' => SequenceKind::Sgr,
-        b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'e' | b'a'
-        | b'`' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'S' | b'T' | b'X' | b'@' | b'b' | b'r' => {
-            // CSI … T is scroll-down, but CSI … ; … ; … t is the
-            // window op; uppercase T here is edit.
-            SequenceKind::Edit
-        }
+        // A private marker means the final is not ECMA SGR
+        // (CSI > … m is modifyOtherKeys).
+        b'm' if private.is_none() => SequenceKind::Sgr,
+        b'm' => SequenceKind::Mode,
+        b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
+        | b'e' => SequenceKind::Cursor,
+        b'J' | b'K' | b'L' | b'M' | b'P' | b'S' | b'T' | b'X' | b'@' | b'b' | b'r' | b's'
+        | b'u' => SequenceKind::Edit,
         b'h' | b'l' => SequenceKind::Mode,
         b't' => SequenceKind::Window,
-        b'c' | b'n' | b'R' | b'q' if intermediates.contains(&b' ') || final_byte != b'q' => {
-            // DA / DSR / CPR / DECRQM-ish queries elicit a reply.
-            // Plain CSI … q is cursor style (stateful, below).
-            if final_byte == b'q' && !intermediates.contains(&b'$') {
-                SequenceKind::Mode
-            } else {
-                SequenceKind::Query
-            }
-        }
-        b'u' if params.first() == Some(&b'?') => SequenceKind::Query,
-        _ => {
-            let _ = params;
-            SequenceKind::EscapeOther
-        }
+        b'q' if intermediates == [b' '] => SequenceKind::Cursor, // DECSCUSR
+        _ => SequenceKind::EscapeOther,
     }
 }
 
@@ -974,7 +1023,12 @@ pub fn summary(stats: &StreamStats) -> String {
 /// stream — the chunk-boundary invariance probe used by tests and
 /// available to hosts validating a policy layer.
 pub fn classify_in_chunks(input: &[u8], chunk: usize) -> Vec<SequenceKind> {
-    let chunk = chunk.max(1);
+    // Sub-chunk internally so neither the per-feed byte cap
+    // nor the per-feed event cap can silently drop units from
+    // the classification stream: at most one event per byte
+    // (plus oversized/abort companions), so 4096 stays well
+    // under MAX_EVENTS_PER_FEED.
+    let chunk = chunk.clamp(1, 4096);
     let mut stream = VtStream::new();
     let mut kinds = Vec::new();
     for part in input.chunks(chunk) {
@@ -1242,5 +1296,255 @@ mod tests {
         assert!(!text.contains("c2VjcmV0"));
         assert!(!text.contains("hello"));
         assert!(text.contains("1 sensitive"));
+    }
+
+    // ---- proof round: seeded/hostile depth ----
+
+    fn text_of(events: &[StreamEvent]) -> Vec<u8> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Text(b) => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn utf8_continuations_in_c1_range_are_text_not_controls() {
+        // Ā = C4 80, Р = D0 90, U+0800 = E0 A0 80,
+        // U+10000 = F0 90 80 80: every continuation byte here
+        // lies in 0x80..=0x9F, the C1 control range. A ground
+        // state that checks C1 before UTF-8 continuation eats
+        // the tail of each character and reports a control.
+        let input = "ĀР\u{800}\u{10000}z";
+        for chunk in [1usize, 2, 3, 5, 64] {
+            let mut s = VtStream::new();
+            let mut events = Vec::new();
+            for part in input.as_bytes().chunks(chunk) {
+                events.extend(s.feed(part).events);
+            }
+            events.extend(s.finish().events);
+            assert_eq!(text_of(&events), input.as_bytes(), "chunk={chunk}");
+            assert_eq!(s.stats().invalid_bytes, 0, "chunk={chunk}");
+            assert_eq!(s.stats().controls, 0, "chunk={chunk}");
+        }
+        // Overlong / surrogate encodings are invalid bytes, and
+        // their continuation bytes must not leak as C1 controls.
+        let (events, stats) = feed_all(&[b"\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80"]);
+        assert!(stats.invalid_bytes >= 4, "{stats:?}");
+        assert!(text_of(&events).is_empty());
+    }
+
+    #[test]
+    fn split_utf8_interrupted_by_sequence_does_not_join_across_it() {
+        // 0xC3 promises a continuation; ESC breaks the promise.
+        // The 0xA9 after the CSI is a stray continuation, not
+        // the second half of an é spanning the sequence.
+        let (events, stats) = feed_all(&[b"\xc3\x1b[31m\xa9"]);
+        assert_eq!(stats.invalid_bytes, 2, "{events:?}");
+        assert!(text_of(&events).is_empty(), "{events:?}");
+        let kinds: Vec<SequenceKind> = events.iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SequenceKind::InvalidBytes,
+                SequenceKind::Sgr,
+                SequenceKind::InvalidBytes
+            ]
+        );
+        // Same for an ASCII byte and a C1 introducer breaking
+        // the promise: the held lead byte is invalid, in order.
+        let (events, stats) = feed_all(&[b"\xc3a"]);
+        assert_eq!(stats.invalid_bytes, 1);
+        assert_eq!(text_of(&events), b"a");
+        // A C1-range byte after a lead byte is its
+        // continuation (\u{db} here), not a C1 introducer:
+        // UTF-8 context wins, as in the test above.
+        let (events, stats) = feed_all(&[b"\xc3\x9b31m"]);
+        assert_eq!(stats.invalid_bytes, 0);
+        assert_eq!(stats.csi, 0);
+        assert_eq!(text_of(&events), "\u{db}31m".as_bytes());
+    }
+
+    #[test]
+    fn osc_command_needs_delimiter_and_survives_leading_zeros() {
+        assert_eq!(parse_osc_command(b"52;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"52"), Some(52));
+        assert_eq!(parse_osc_command(b"00052;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"00000000000052;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"0;title"), Some(0));
+        // Digits glued to text are not a command number: a
+        // clipboard payload must not be *invented* from them,
+        // and a real one must not be downgraded by padding.
+        assert_eq!(parse_osc_command(b"52abc"), None);
+        assert_eq!(parse_osc_command(b"52;c"), Some(52));
+        assert_eq!(parse_osc_command(b"999999999999999;x"), Some(u32::MAX));
+        let (events, _) = feed_all(&[b"\x1b]00052;c;QUJD\x07"]);
+        assert!(matches!(
+            &events[0],
+            StreamEvent::Str {
+                kind: SequenceKind::Clipboard,
+                osc_command: Some(52),
+                ..
+            }
+        ));
+        assert_eq!(events[0].risk(), Risk::Sensitive);
+        // Prefix lookalikes classify by their real meaning.
+        for (payload, kind) in [
+            (&b"\x1b]9;99;hello\x07"[..], SequenceKind::Notification),
+            (&b"\x1b]9;9;/tmp\x07"[..], SequenceKind::WorkingDirectory),
+            (&b"\x1b]9;9\x07"[..], SequenceKind::WorkingDirectory),
+            (
+                &b"\x1b]1337;CurrentDirEvil=/tmp\x07"[..],
+                SequenceKind::OscOther,
+            ),
+            (
+                &b"\x1b]1337;CurrentDir=/tmp\x07"[..],
+                SequenceKind::WorkingDirectory,
+            ),
+            (&b"\x1b]117;?\x07"[..], SequenceKind::Color),
+            (&b"\x1b]119;?\x07"[..], SequenceKind::Color),
+            (&b"\x1b]105;1\x07"[..], SequenceKind::Color),
+        ] {
+            let (events, _) = feed_all(&[payload]);
+            assert_eq!(events[0].kind(), kind, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn csi_classification_keeps_query_risk() {
+        // DECRQM / DECRPM elicit replies: response injection,
+        // not a benign state change.
+        assert_eq!(classify_csi(b"", b"$", b'p'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"$", b'r'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"?", b"", b'u'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'c'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'n'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'R'), SequenceKind::Query);
+        // A private marker means the final is not ECMA SGR.
+        assert_eq!(classify_csi(b"?", b"", b'm'), SequenceKind::Mode);
+        assert_eq!(classify_csi(b">", b"", b'm'), SequenceKind::Mode);
+        assert_eq!(classify_csi(b"", b"", b'm'), SequenceKind::Sgr);
+        // DECSCUSR is CSI Ps SP q; plain q is not.
+        assert_eq!(classify_csi(b"5", b" ", b'q'), SequenceKind::Cursor);
+        assert_eq!(classify_csi(b"", b"", b's'), SequenceKind::Edit);
+        assert_eq!(classify_csi(b">1", b"", b'u'), SequenceKind::Edit);
+        let (events, stats) = feed_all(&[b"\x1b[$p\x1b[?25m"]);
+        assert_eq!(stats.sensitive, 1, "{events:?}");
+        assert_eq!(events[0].risk(), Risk::Sensitive);
+    }
+
+    #[test]
+    fn dropped_bytes_are_counted_on_every_oversized_path() {
+        // CSI intermediate flood: every dropped byte counts,
+        // not just the one that crossed the cap.
+        let mut input = b"\x1b[".to_vec();
+        input.extend(std::iter::repeat(b' ').take(64));
+        input.push(b'm');
+        let (_, stats) = feed_all(&[&input]);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(
+            stats.dropped_payload_bytes,
+            64 - MAX_ESC_INTERMEDIATES as u64
+        );
+        // ESC intermediate flood likewise.
+        let mut input = vec![0x1B];
+        input.extend(std::iter::repeat(b'(').take(64));
+        input.push(b'B');
+        let (_, stats) = feed_all(&[&input]);
+        assert_eq!(
+            stats.dropped_payload_bytes,
+            64 - MAX_ESC_INTERMEDIATES as u64
+        );
+        // An oversized string aborted by CAN still reports the
+        // bytes it dropped; aborting is not a way to launder
+        // the count.
+        let mut input = b"\x1b]0;".to_vec();
+        input.extend(std::iter::repeat(b'A').take(MAX_STRING_PENDING + 100));
+        input.push(0x18);
+        let (events, stats) = feed_all(&[&input]);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.aborted, 1);
+        assert_eq!(stats.dropped_payload_bytes, 102, "{events:?}");
+    }
+
+    #[test]
+    fn classify_in_chunks_is_dense_and_large_chunk_safe() {
+        // More completed units than one feed returns, and a
+        // chunk size past the per-feed byte cap: neither may
+        // silently lose classifications.
+        let mut input = Vec::new();
+        for _ in 0..20_000 {
+            input.extend_from_slice(b"\x1b[31m");
+        }
+        let whole = classify_in_chunks(&input, usize::MAX);
+        assert_eq!(whole.len(), 20_000);
+        assert_eq!(classify_in_chunks(&input, 1), whole);
+        assert_eq!(classify_in_chunks(&input, 65_536), whole);
+    }
+
+    #[test]
+    fn seeded_token_corpus_chunk_invariance() {
+        // Deterministic token soup: text (incl. C1-range
+        // continuations), CSI queries, OSCs, aborts, invalid
+        // bytes, split-prone introducers.
+        let tokens: &[&[u8]] = &[
+            "ĀР".as_bytes(),
+            b"\x1b[?25l",
+            b"\x1b[$p",
+            b"\x1b]00052;c;QUJD\x07",
+            b"\x1b]9;99;hi\x07",
+            b"\x1b(B",
+            b"\xff\xc3",
+            b"\xa9",
+            b"\x18",
+            b"\x9b31m",
+            b"\x1b]8;;https://x.example\x1b\\",
+            b"plain ",
+            b"\xc3\xa9",
+            b"\x07",
+            b"\x1b[5 q",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..40 {
+            let mut input = Vec::new();
+            for _ in 0..120 {
+                input.extend_from_slice(tokens[(next() as usize) % tokens.len()]);
+            }
+            let whole = classify_in_chunks(&input, input.len().max(1));
+            for chunk in [1usize, 2, 3, 7, 31] {
+                assert_eq!(
+                    classify_in_chunks(&input, chunk),
+                    whole,
+                    "chunk={chunk} input={input:?}"
+                );
+            }
+            // Text + invalid accounting is chunk-invariant too.
+            let collect = |chunk: usize| {
+                let mut s = VtStream::new();
+                let mut events = Vec::new();
+                for part in input.chunks(chunk) {
+                    events.extend(s.feed(part).events);
+                }
+                events.extend(s.finish().events);
+                (
+                    text_of(&events),
+                    s.stats().invalid_bytes,
+                    s.stats().controls,
+                )
+            };
+            assert_eq!(collect(1), collect(input.len().max(1)));
+            // Text events are always valid UTF-8.
+            let (text, _, _) = collect(3);
+            assert!(std::str::from_utf8(&text).is_ok());
+        }
     }
 }

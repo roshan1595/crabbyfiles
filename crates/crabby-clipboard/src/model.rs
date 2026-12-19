@@ -613,7 +613,25 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     // Long single token with mixed character classes: likely a
     // password or API key rather than a word.
-    if !t.contains(char::is_whitespace) && t.len() >= 20 {
+    // A long lowercase hyphenated slug (many short word
+    // segments) is a title, not a token: slugifying a
+    // benign sentence must not become "sensitive".
+    let slug_shaped = t.len() >= 20
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && {
+            let segments: Vec<&str> = t.split('-').collect();
+            segments.len() >= 6
+                && segments
+                    .iter()
+                    .all(|seg| !seg.is_empty() && seg.len() <= 12)
+                && segments
+                    .iter()
+                    .filter(|seg| seg.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .count()
+                    >= 4
+        };
+    if !slug_shaped && !t.contains(char::is_whitespace) && t.len() >= 20 {
         let classes = [
             t.bytes().any(|b| b.is_ascii_lowercase()),
             t.bytes().any(|b| b.is_ascii_uppercase()),
@@ -630,6 +648,7 @@ pub fn looks_sensitive(text: &str) -> bool {
     // while "password: hunter2" in a long log still masks.
     for name in [
         "password",
+        "passphrase",
         "passwd",
         "api_key",
         "apikey",
@@ -640,6 +659,9 @@ pub fn looks_sensitive(text: &str) -> bool {
         "authorization",
         "secret",
         "token",
+        "credential",
+        "session_id",
+        "sessionid",
     ] {
         if has_secret_assignment(&lower_early, name) {
             return true;
@@ -662,21 +684,85 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
         if !before_ok {
             continue;
         }
-        let rest = lower[pos + name.len()..].trim_start_matches(['"', '\'']);
-        let rest = rest.trim_start();
-        let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+        let rest = lower[pos + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']);
+        // `=`, `:`, and the `:=` / `=>` spellings.
+        let Some(value) = rest
+            .strip_prefix(":=")
+            .or_else(|| rest.strip_prefix("=>"))
+            .or_else(|| rest.strip_prefix('='))
+            .or_else(|| rest.strip_prefix(':'))
+        else {
             continue;
         };
-        // A value must follow (not just punctuation/closing
-        // quotes); placeholders like "password: <redacted>"
-        // still count, masking is the safe direction.
-        let value = value.trim().trim_start_matches(['"', '\'']);
-        if value
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '<' | '*' | '_' | '-'))
+        // A value must follow on the same line (not just
+        // punctuation/closing quotes); placeholders like
+        // "password: <redacted>" still count, masking is
+        // the safe direction. Marker-first YAML/TOML shapes
+        // count too: block scalars (`|`, `>`), anchors and
+        // aliases (`&`, `*`), tags (`!`) and flow values
+        // (`[`, `{`) all put a non-alphanumeric before the
+        // secret, and requiring an alphanumeric first
+        // character let every one of them through.
+        let (same_line, following) = match value.split_once('\n') {
+            Some((line, rest)) => (line, Some(rest)),
+            None => (value, None),
+        };
+        let value = same_line.trim().trim_start_matches(['"', '\'']);
+        // References/placeholders are not secrets:
+        // `${TOKEN}`, `$(TOKEN)` and JSON-object/array
+        // values (`"apiKey": {"type": ...}` — any real
+        // secret inside is caught by its own assignment).
+        let placeholder = value.starts_with("${")
+            || value.starts_with("$(")
+            || value.starts_with("{\"")
+            || value.starts_with("{'")
+            || value.starts_with("[\"")
+            || value.starts_with("['")
+            || value == "{}"
+            || value == "[]";
+        if !placeholder
+            && value.chars().next().is_some_and(|c| {
+                c.is_alphanumeric()
+                    || matches!(c, '<' | '*' | '_' | '-' | '|' | '>' | '&' | '!' | '[' | '{')
+            })
         {
             return true;
+        }
+        if !value.is_empty() {
+            continue;
+        }
+        // Empty same-line value: the assigned value may sit
+        // on the following line (YAML nested scalar, JSON
+        // pretty-printing). It counts only when that line
+        // is indented or quoted and is not itself a
+        // `key:`/`key=` line, so a bare `password:` label
+        // followed by the next field stays visible.
+        let Some(following) = following else { continue };
+        for line in following.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let trimmed = line.trim();
+            let bare = trimmed.trim_start_matches(['"', '\'']);
+            let key_like = {
+                let head: String = bare
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .collect();
+                !head.is_empty()
+                    && bare[head.len()..]
+                        .trim_start_matches(['"', '\'', ' ', '\t'])
+                        .starts_with([':', '='])
+            };
+            if !key_like
+                && bare
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '<' | '*' | '_' | '-'))
+            {
+                return true;
+            }
+            break;
         }
     }
     false
@@ -2325,5 +2411,78 @@ mod tests {
         assert!(!looks_sensitive("DE88 3704 0044 0532 0130 00"));
         assert!(!looks_sensitive("XX89 3704 0044 0532 0130 00"));
         assert!(!looks_sensitive("order DE89 items shipped"));
+    }
+}
+
+// ------------------------------------------------------------------
+// Proof/depth round: secret-assignment detection shapes.
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn proof_secret_assignment_value_shapes() {
+        // The value starter set used to require an
+        // alphanumeric first character, so YAML/TOML/JSON
+        // shapes that put a marker before the secret value
+        // were not detected as sensitive at all: block
+        // scalars, anchors, aliases, tags and flow values
+        // laundered the assignment past every gate that
+        // relies on looks_sensitive.
+        for text in [
+            "password: |\n  hunter2x\n",
+            "password: >\n  hunter2x\n",
+            "password: &anchor hunter2x\n",
+            "password: *anchor\n",
+            "password: !!str hunter2x\n",
+            "password: !custom hunter2x\n",
+            "password: [hunter2x]\n",
+            "password: {value: hunter2x}\n",
+            "api_key = \"\"\"hunter2x\"\"\"\n",
+            "token: 'hunter2x'\n",
+            "\"password\": \"hunter2x\"\n",
+            "DB_PASSWORD=hunter2x",
+            "password:=hunter2x",
+        ] {
+            assert!(looks_sensitive(text), "must detect {text:?}");
+        }
+        // Lookalike names and empty assignments stay visible.
+        for text in [
+            "password_hint: first pet",
+            "tokenizer = fast",
+            "secretary: ada",
+            "the password field is required",
+            "password:\nuser: ada\n",
+            "token:\nname: build\n",
+        ] {
+            assert!(!looks_sensitive(text), "must not mask {text:?}");
+        }
+        // A value on the following indented line is still
+        // the assigned value.
+        assert!(looks_sensitive("password:\n  hunter2x\n"));
+        assert!(looks_sensitive("\"password\":\n\"hunter2x\""));
+    }
+
+    #[test]
+    fn proof_placeholders_visible_credential_names_hidden() {
+        // References/placeholders are not secrets.
+        for text in [
+            "API_TOKEN=${TOKEN_FROM_ENV}",
+            "API_TOKEN := $(TOKEN_FROM_ENV)",
+            "api_token=${vault:token}",
+            "meeting-moved-to-friday-4-00-pm-est-bring-the-release-checklist",
+            "\"apiKey\": {\"type\": \"apiKey\", \"name\": \"X-Key\"}",
+        ] {
+            assert!(!looks_sensitive(text), "placeholder hidden: {text}");
+        }
+        // Credential/cookie/session assignment names are.
+        for text in [
+            "MY_CREDENTIAL=hunter2x",
+            "credential: hunter2x",
+            "session_id=abc123",
+            "password:\nhunter2x",
+        ] {
+            assert!(looks_sensitive(text), "secret visible: {text}");
+        }
     }
 }
